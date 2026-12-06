@@ -13,7 +13,7 @@ import { compile, mergeNodes, parseNodes } from '../src/shared/compiler.js';
 import { fetchSource, parseUpstream, parseUserinfo, userinfoHeader } from '../src/server/subscriptions.mjs';
 import { openDatabase } from '../src/server/storage/database.mjs';
 import { openVault } from '../src/server/storage/objects.mjs';
-import { publicAddress } from '../src/server/upstream.mjs';
+import { publicAddress, publicAddresses, upstreamRequest } from '../src/server/upstream.mjs';
 
 const addr = 'https://nodes.example/first';
 const sample = (name, host = 'proxy.example') => 'ss://YWVzLTEyOC1nY206cGFzcw@' + host + ':443#' + name;
@@ -2697,5 +2697,269 @@ test('self-hosted mode disables idle publication expiry by default while keeping
     await close(app2);
     await new Promise((resolve) => setTimeout(resolve, 25));
     await rm(dir2, { recursive: true, force: true });
+  }
+});
+
+test('cleanup drains more than 12 queued jobs in bounded batches and respects cleanupMaxJobs', async () => {
+  const db = await openDatabase({ driver: 'sqlite', sqlitePath: ':memory:' });
+  const key = Buffer.alloc(32, 11).toString('base64');
+  const vault = await openVault({ driver: 'sqlite', sqlitePath: ':memory:', key, publicMode: false });
+  const removed = [];
+  const objects = {
+    async put() {},
+    async get() { return ''; },
+    async remove(_storage, objectKey) { removed.push(objectKey); },
+  };
+  const app = createServer({
+    sqlitePath: ':memory:',
+    key,
+    openDatabase: () => db,
+    objects,
+    cleanupBatchSize: 20,
+    cleanupMaxJobs: 65,
+  });
+  try {
+    const oldDue = Date.now() - 10000;
+    for (let i = 0; i < 80; i++) {
+      const id = String(i).padStart(32, 'a');
+      const objKey = 'subgraft/' + id + '/artifact-' + String(i).padStart(32, 'b');
+      const binding = vault.seal(
+        { storage: { type: 's3', endpoint: 'https://storage.example', bucket: 'b', region: 'auto', accessKeyId: 'k', secretAccessKey: 's' } },
+        id,
+      );
+      await db.all(
+        'INSERT INTO subgraft_cleanup (id, binding, object_key, due, attempts) VALUES (?, ?, ?, ?, 0)',
+        objKey, binding, objKey, oldDue + i,
+      );
+    }
+
+    const first = await app.cleanup();
+    assert.equal(first.processed, 65);
+    assert.equal(first.failed, 0);
+    assert.equal(removed.length, 65);
+    assert.equal((await db.all('SELECT id FROM subgraft_cleanup')).length, 15);
+
+    const second = await app.cleanup();
+    assert.equal(second.processed, 15);
+    assert.equal(second.failed, 0);
+    assert.equal(removed.length, 80);
+    assert.deepEqual(await db.all('SELECT id FROM subgraft_cleanup'), []);
+  } finally {
+    await close(app);
+  }
+});
+
+test('first-fetch failure removes 0-byte snapshot placeholder while existing snapshots stay intact and cleanup purges orphaned placeholders', async () => {
+  const db = await openDatabase({ driver: 'sqlite', sqlitePath: ':memory:' });
+  let failUpstream = true;
+  const app = createServer({
+    sqlitePath: ':memory:',
+    openDatabase: () => db,
+    refreshMs: 0,
+    request: async () => (failUpstream ? { status: 500, headers: {}, text: '' } : good(sample('ValidNode'))),
+  });
+  const origin = await listen(app);
+  try {
+    // 1. First fetch fails -> no 0-byte zombie placeholder left behind
+    const failedRes = await post(origin + '/api/source', {
+      client: 'clash',
+      sources: [source('bad', 'BadFeed', 'https://fail-first.example/sub')],
+    });
+    assert.equal(failedRes.status, 200);
+    assert.ok((await failedRes.json()).entries[0].error);
+    assert.deepEqual(await db.all('SELECT id FROM subgraft_source_snapshot'), []);
+
+    // 2. Subsequent successful fetch stores valid snapshot
+    failUpstream = false;
+    const okRes = await post(origin + '/api/source', {
+      client: 'clash',
+      sources: [source('good', 'GoodFeed')],
+    });
+    assert.equal(okRes.status, 200);
+    const [saved] = await db.all('SELECT id, version, bytes, lease, lease_until FROM subgraft_source_snapshot');
+    assert.ok(saved && saved.version && Number(saved.bytes) > 0);
+
+    // 3. Refresh failure on an existing snapshot preserves valid data and clears lease
+    failUpstream = true;
+    const retryRes = await post(origin + '/api/source', {
+      client: 'clash',
+      sources: [source('good', 'GoodFeed')],
+      force: true,
+    });
+    assert.equal(retryRes.status, 200);
+    assert.ok((await retryRes.json()).entries[0].error);
+    const [afterFail] = await db.all('SELECT id, version, bytes, lease, lease_until FROM subgraft_source_snapshot');
+    assert.equal(afterFail.id, saved.id);
+    assert.equal(afterFail.version, saved.version);
+    assert.equal(afterFail.lease, '');
+    assert.equal(Number(afterFail.lease_until), 0);
+
+    // 4. Crash-orphaned placeholder row (version='', expired lease) is purged by cleanup even with recent updated timestamp
+    const now = Date.now();
+    await db.all(
+      "INSERT INTO subgraft_source_snapshot (id, version, updated, lease, lease_until, bytes, payload) VALUES (?, '', ?, 'dead-lease', ?, 0, '')",
+      'orphaned-placeholder', now, now - 1000,
+    );
+    await app.cleanup();
+    const rows = await db.all('SELECT id FROM subgraft_source_snapshot');
+    assert.deepEqual(rows.map((r) => r.id), [saved.id]);
+  } finally {
+    await close(app);
+  }
+});
+
+test('upstreamRequest preserves multiple DNS addresses for Happy Eyeballs failover while still blocking mixed private IPs', async (t) => {
+  const http = await import('node:http');
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('failover-ok');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  t.mock.method(dns, 'lookup', async (hostname) => {
+    if (hostname === 'dualstack.test') {
+      return [
+        { address: '::1', family: 6 },
+        { address: '127.0.0.1', family: 4 },
+      ];
+    }
+    if (hostname === 'mixed-multi.test') {
+      return [
+        { address: '1.1.1.1', family: 4 },
+        { address: '10.0.0.5', family: 4 },
+      ];
+    }
+    if (hostname === 'public-multi.test') {
+      return [
+        { address: '2606:4700:4700::1111', family: 6 },
+        { address: '1.1.1.1', family: 4 },
+      ];
+    }
+    throw Object.assign(new Error('ENOTFOUND ' + hostname), { code: 'ENOTFOUND' });
+  });
+
+  try {
+    assert.deepEqual(await publicAddresses('public-multi.test'), [
+      { address: '2606:4700:4700::1111', family: 6 },
+      { address: '1.1.1.1', family: 4 },
+    ]);
+    await assert.rejects(() => publicAddresses('mixed-multi.test'), /受限网络/);
+    await assert.rejects(() => upstreamRequest('https://mixed-multi.test/sub'), /受限网络/);
+
+    const res = await upstreamRequest('http://dualstack.test:' + port + '/sub', {
+      policy: { publicMode: false, allowHosts: ['dualstack.test'] },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.text, 'failover-ok');
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('isDynamicCacheFresh validates source snapshot updated timestamp after re-publish with frontend artifact', async () => {
+  const db = await openDatabase({ driver: 'sqlite', sqlitePath: ':memory:' });
+  let hits = 0;
+  let broken = false;
+  const app = createServer({
+    sqlitePath: ':memory:',
+    openDatabase: () => db,
+    refreshMs: 60000,
+    request: async () => {
+      hits++;
+      if (broken) return { status: 500, headers: {}, text: '' };
+      return good(sample('SnapshotNode-v' + hits));
+    },
+  });
+  const origin = await listen(app);
+  try {
+    const feed = [source('s1', 'Feed1')];
+    const sbConfig = createPreset('singbox', 'simple');
+
+    // Fetch v1 into subgraft_source_snapshot
+    const srcRes = await (await post(origin + '/api/source', { client: 'singbox', sources: feed })).json();
+    assert.equal(hits, 1);
+    const compiledV1 = compile({ ...sbConfig, nodes: srcRes.entries[0].nodes }, 'singbox', { mode: 'full' });
+    const artifactV1 = JSON.stringify(compiledV1.config, null, 2) + '\n';
+
+    // Backdate source snapshot updated timestamp to 3 hours ago
+    const staleTs = Date.now() - 3 * 3600 * 1000;
+    await db.all('UPDATE subgraft_source_snapshot SET updated = ?', staleTs);
+
+    // Publish with frontend artifact (sets built = now and binds stale snapshot version)
+    const pubRes = await post(origin + '/api/publish', {
+      client: 'singbox',
+      config: sbConfig,
+      sources: feed,
+      artifact: { text: artifactV1 },
+    });
+    assert.equal(pubRes.status, 201);
+    const pub = await pubRes.json();
+
+    // Pull must NOT treat the 3-hour-old snapshot as fresh; must refresh to SnapshotNode-v2
+    const pull1 = await fetch(pub.url);
+    assert.equal(pull1.status, 200);
+    assert.match(await pull1.text(), /SnapshotNode-v2/);
+    assert.equal(hits, 2);
+
+    // Second pull within 60s reuses fresh cache
+    const pull2 = await fetch(pub.url);
+    assert.equal(pull2.status, 200);
+    assert.match(await pull2.text(), /SnapshotNode-v2/);
+    assert.equal(hits, 2);
+
+    // Backdate snapshot again and republish while upstream is down -> gracefully falls back to submitted artifact (200)
+    await db.all('UPDATE subgraft_source_snapshot SET updated = ?', staleTs);
+    const repubRes = await post(origin + '/api/publish', {
+      client: 'singbox',
+      config: sbConfig,
+      sources: feed,
+      artifact: { text: artifactV1 },
+    }, pub.managementToken);
+    assert.equal(repubRes.status, 200);
+
+    broken = true;
+    const fallback = await fetch(pub.url);
+    assert.equal(fallback.status, 200);
+    assert.match(await fallback.text(), /SnapshotNode-v1/);
+    assert.equal(hits, 3);
+  } finally {
+    await close(app);
+  }
+});
+
+test('schema.sql creates composite (owner, client) and workspace (touched) indexes and idempotently upgrades legacy owner index', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { DatabaseSync } = await import('node:sqlite');
+  const ddl = await readFile(new URL('../src/server/storage/schema.sql', import.meta.url), 'utf8');
+
+  // 1. Fresh DB has new indexes and not legacy single-column owner index
+  const fresh = await openDatabase({ driver: 'sqlite', sqlitePath: ':memory:' });
+  try {
+    const indexes = (await fresh.all("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'subgraft_%' ORDER BY name")).map((r) => r.name);
+    assert.ok(indexes.includes('subgraft_publication_owner_client'));
+    assert.ok(indexes.includes('subgraft_workspace_touched'));
+    assert.ok(!indexes.includes('subgraft_publication_owner'));
+  } finally {
+    await fresh.close();
+  }
+
+  // 2. Existing legacy DB with single-column subgraft_publication_owner migrates cleanly
+  const legacy = new DatabaseSync(':memory:');
+  try {
+    const legacyDdl = ddl
+      .replace(/DROP INDEX IF EXISTS subgraft_publication_owner;\r?\nCREATE INDEX IF NOT EXISTS subgraft_publication_owner_client ON subgraft_publication \(owner, client\);/, 'CREATE INDEX IF NOT EXISTS subgraft_publication_owner ON subgraft_publication (owner);')
+      .replace(/CREATE INDEX IF NOT EXISTS subgraft_workspace_touched ON subgraft_workspace \(touched\);/, '');
+    legacy.exec(legacyDdl);
+    assert.equal(legacy.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'subgraft_publication_owner'").all().length, 1);
+
+    legacy.exec(ddl);
+    const upgraded = legacy.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'subgraft_%' ORDER BY name").all().map((r) => r.name);
+    assert.ok(upgraded.includes('subgraft_publication_owner_client'));
+    assert.ok(upgraded.includes('subgraft_workspace_touched'));
+    assert.ok(!upgraded.includes('subgraft_publication_owner'));
+  } finally {
+    legacy.close();
   }
 });

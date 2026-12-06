@@ -141,6 +141,7 @@ export function createPreviewController({
     compileSeq++;
     clearTimeout(compileTimer);
     compileTimer = null;
+    state.compileBusy = false;
   }
 
   function scheduleCompile(explicitMode) {
@@ -164,18 +165,34 @@ export function createPreviewController({
         nodeCount > LARGE_NODE_THRESHOLD
           ? LARGE_COMPILE_DEBOUNCE_MS
           : COMPILE_DEBOUNCE_MS;
-      compileTimer = setTimeout(() => generatePreview(nextMode, false), delay);
+      compileTimer = setTimeout(() => {
+        compileTimer = null;
+        if (
+          state.appView !== "config" ||
+          state.page !== "preview" ||
+          state.previewEdited
+        ) {
+          return;
+        }
+        void generatePreview(nextMode, false, { navigateToPreview: false });
+      }, delay);
     }
   }
 
-  async function generatePreview(mode, notify = true) {
+  async function generatePreview(mode, notify = true, { navigateToPreview = true } = {}) {
     clearTimeout(compileTimer);
     compileTimer = null;
+    if (
+      !navigateToPreview &&
+      (state.appView !== "config" || state.page !== "preview")
+    ) {
+      return null;
+    }
     const key = state.project.client;
     const resolvedMode = mode ?? defaultPreviewMode(key);
     const seq = ++compileSeq;
     state.compileBusy = true;
-    if (state.appView !== "config" || state.page !== "preview") {
+    if (navigateToPreview && (state.appView !== "config" || state.page !== "preview")) {
       state.appView = "config";
       state.page = "preview";
     }
@@ -187,7 +204,13 @@ export function createPreviewController({
       let sourceErrors = [];
       if (needsNodes) {
         const fetched = await ensureSubscriptionNodes({ force: false });
-        if (seq !== compileSeq || key !== state.project.client) return null;
+        if (
+          seq !== compileSeq ||
+          key !== state.project.client ||
+          (!navigateToPreview && (state.appView !== "config" || state.page !== "preview"))
+        ) {
+          return null;
+        }
         sourceErrors = fetched.errors || [];
       }
       const result = compileLocal(key, state.project.clients[key], { mode: resolvedMode });
@@ -195,14 +218,19 @@ export function createPreviewController({
         result.warnings = [...(result.warnings || []), ...sourceErrors];
         result.warningDetails = [
           ...(result.warningDetails || []),
-          ...sourceErrors.map((message) => ({ message, section: "convert" })),
+          ...sourceErrors.map((message) => ({ message, section: "subscriptions" })),
         ];
       }
-      if (seq !== compileSeq || key !== state.project.client) return null;
+      if (
+        seq !== compileSeq ||
+        key !== state.project.client ||
+        (!navigateToPreview && (state.appView !== "config" || state.page !== "preview"))
+      ) {
+        return null;
+      }
       state.compileResult = markRaw({ ...result, mode: resolvedMode, client: key, remote: needsNodes });
       state.previewDraft = result.text || "";
       state.previewEdited = false;
-      state.committedPreview = undefined;
       state.previewVerified = "";
       if (notify && !result.errors?.length) toast(tr("配置已生成。", "Config generated."));
       return result;
@@ -245,7 +273,7 @@ export function createPreviewController({
       result.warnings = [...(result.warnings || []), ...sourceErrors];
       result.warningDetails = [
         ...(result.warningDetails || []),
-        ...sourceErrors.map((message) => ({ message, section: "convert" })),
+        ...sourceErrors.map((message) => ({ message, section: "subscriptions" })),
       ];
     }
     return result;
@@ -339,7 +367,6 @@ export function createPreviewController({
     }
     state.compileBusy = false;
     state.previewEdited = false;
-    state.committedPreview = undefined;
     save({ markCustom: true, immediatePersist: true });
     resetCompileTimer();
     const {

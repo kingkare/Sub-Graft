@@ -86,6 +86,57 @@ const {
   },
   getInputId: (rowId) => `mitm-host-${rowId}`,
 });
+
+const hostDisplayEntries = computed(() =>
+  hostEntries.value.map((entry) => {
+    if (entry.isAdd) return entry;
+    const item = entry.item;
+    const enabled = item.value
+      ? isEntryEnabled(store.cfg.value, "mitm.hostnames", item.value, item.rawIdx)
+      : true;
+    return {
+      ...entry,
+      enabled,
+    };
+  }),
+);
+
+let skipChangeEl = null;
+
+function onHostInput(rowId, event) {
+  if (skipChangeEl === event.target) {
+    skipChangeEl = null;
+  }
+  draftHosts.value[rowId] = event.target.value;
+}
+
+function onHostChange(item, event) {
+  if (skipChangeEl === event.target) {
+    skipChangeEl = null;
+    return;
+  }
+  commitHost(item, event.target.value);
+}
+
+function onHostEnter(item, event) {
+  if (event.isComposing) return;
+  event.preventDefault();
+  const el = event.target;
+  const value = el.value;
+  const trimmed = String(value || "").trim();
+  const unchanged =
+    !item.isPending &&
+    trimmed === item.value &&
+    !Object.hasOwn(draftHosts.value, item.rowId);
+  if (!unchanged) {
+    commitHost(item, value);
+  }
+  skipChangeEl = el;
+  el.blur();
+  setTimeout(() => {
+    if (skipChangeEl === el) skipChangeEl = null;
+  }, 0);
+}
 </script>
 
 <template>
@@ -162,7 +213,7 @@ const {
         <!-- Hostnames -->
         <div v-else-if="activeTab === 'hostnames'" key="hostnames" class="flex flex-col gap-2">
           <UiEntryList class="flex flex-col gap-2">
-            <template v-for="entry in hostEntries" :key="entry.key">
+            <template v-for="entry in hostDisplayEntries" :key="entry.key">
               <UiAddRow
                 v-if="entry.isAdd"
                 :sort-zone="pendingIndex !== null ? '' : 'mitm.hostnames'"
@@ -177,18 +228,14 @@ const {
                 :item-id="entry.item.rowId"
                 :name="(draftHosts[entry.item.rowId] ?? entry.item.value) || t('新主机名', 'New Hostname')"
                 :preview="entry.item.value ? t('MITM 主机名', 'MITM Hostname') : t('填写要匹配的域名', 'Enter domain to match')"
-                :disabled="
-                  entry.item.value
-                    ? !isEntryEnabled(store.cfg.value, 'mitm.hostnames', entry.item.value, entry.item.rawIdx)
-                    : false
-                "
+                :disabled="!entry.enabled"
                 :sort-zone="entry.item.isPending ? '' : 'mitm.hostnames'"
                 :sort-index="entry.item.isPending ? undefined : entry.item.rawIdx"
               >
                 <template #controls>
                   <UiSwitch
                     v-if="entry.item.value"
-                    :model-value="isEntryEnabled(store.cfg.value, 'mitm.hostnames', entry.item.value, entry.item.rawIdx)"
+                    :model-value="entry.enabled"
                     :label="t('启用条目', 'Enable entry')"
                     @update:model-value="
                       store.toggleEntryEnabled('mitm.hostnames', entry.item.value, entry.item.rawIdx, $event)
@@ -215,8 +262,9 @@ const {
                     :value="draftHosts[entry.item.rowId] ?? entry.item.value"
                     :placeholder="t('例如 *.example.com', 'e.g. *.example.com')"
                     class="subgraft-input"
-                    @input="draftHosts[entry.item.rowId] = $event.target.value"
-                    @change="commitHost(entry.item, $event.target.value)"
+                    @input="onHostInput(entry.item.rowId, $event)"
+                    @change="onHostChange(entry.item, $event)"
+                    @keydown.enter="onHostEnter(entry.item, $event)"
                   />
                 </label>
               </UiEntryCard>

@@ -19,6 +19,10 @@ const SENSITIVE_GENERAL_URL_KEYS = [
   "internetTestUrl",
   "networkCheckUrl",
   "profileImgUrl",
+  "serverCheckUrl",
+  "geoLocationChecker",
+  "observatoryProbeUrl",
+  "burstConnectivity",
 ];
 
 export const SENSITIVE_TEXT_RE = new RegExp(
@@ -190,6 +194,9 @@ function stripClientSecrets(rawClient) {
     if ("secret" in c.panel) c.panel.secret = "";
     if (typeof c.panel.url === "string" && hasSensitiveText(c.panel.url)) {
       c.panel.url = "";
+    }
+    if (typeof c.panel.dohServer === "string" && hasSensitiveText(c.panel.dohServer)) {
+      c.panel.dohServer = "";
     }
   }
   if (c.inbound) {

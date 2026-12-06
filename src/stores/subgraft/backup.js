@@ -45,6 +45,9 @@ export function createBackupController({
   markAllHydrated,
   applyTheme,
   applyLocale,
+  resetRepo,
+  clearRulePicker,
+  resetCompileTimer,
 }) {
   const currentLocale = () => locale?.value ?? resolveLocale(state?.project?.preferences?.locale);
   const tr = (zh, en) => (t ? t(zh, en) : tx(zh, en, currentLocale()));
@@ -135,6 +138,9 @@ export function createBackupController({
         }
       }
     }
+    const nextRepoId = validated.client === "singbox" ? "sing" : "meta";
+    const changedBackend = state.project.backend !== validated.backend;
+    const changedRepo = state.repoId !== nextRepoId;
     markAllHydrated?.();
     state.project = validated;
     state.editedSources.clear();
@@ -147,7 +153,6 @@ export function createBackupController({
     state.manualNodesErrorsByClient = {};
     state.manualNodesWarningsByClient = {};
     state.compileResult = null;
-    state.committedPreview = undefined;
     state.previewDraft = "";
     state.previewVerified = "";
     state.previewEdited = false;
@@ -156,6 +161,12 @@ export function createBackupController({
     state.sectionBaseline = "";
     state.sectionEditMode = false;
     state.editorDirty = false;
+    resetCompileTimer?.();
+    if (changedRepo || changedBackend) {
+      state.repoId = nextRepoId;
+      resetRepo?.();
+    }
+    clearRulePicker?.();
     state.appView = "convert";
     state.page = "general";
     state.configRevision++;

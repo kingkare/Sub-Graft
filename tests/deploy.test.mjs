@@ -337,6 +337,7 @@ test('stageDeployTargets builds slim, isolated, self-contained trees for all 5 d
     const wbWrangler = await readFile(path.join(wb, 'wrangler.toml'), 'utf8');
     assert.doesNotMatch(wbWrangler, /\[assets\]|00000000-0000-0000-0000-000000000000/);
     assert.match(wbWrangler, /SUBGRAFT_ALLOWED_ORIGINS = "\*"/);
+    assert.match(wbWrangler, /crons = \["0 \* \* \* \*"\]/);
     assert.equal(await exists(path.join(wb, 'src/shared/schemas')), false);
     assert.equal(await exists(path.join(wb, 'src/shared/section-sync')), false);
     assert.equal(await exists(path.join(wb, 'src/server/storage/http-sql.mjs')), true);
@@ -362,6 +363,7 @@ test('stageDeployTargets builds slim, isolated, self-contained trees for all 5 d
     const wfWrangler = await readFile(path.join(wf, 'wrangler.toml'), 'utf8');
     assert.match(wfWrangler, /pnpm build && node src\/scripts\/prepare-worker\.mjs/);
     assert.match(wfWrangler, /\[assets\]/);
+    assert.match(wfWrangler, /crons = \["0 \* \* \* \*"\]/);
     assert.doesNotMatch(wfWrangler, /00000000-0000-0000-0000-000000000000/);
 
     // 3. deploy-vercel-backend: pure API Function, zero Vite/dist/frontend/schemas
@@ -376,6 +378,9 @@ test('stageDeployTargets builds slim, isolated, self-contained trees for all 5 d
     assert.equal(await exists(path.join(vb, 'src/shared/schemas')), false);
     assert.equal(await exists(path.join(vb, 'src/server/server.mjs')), false);
     assert.equal(await exists(path.join(vb, 'api/subgraft.mjs')), true);
+    assert.deepEqual(vbVercel.crons, [{ path: '/api/cleanup', schedule: '0 3 * * *' }]);
+    const vbEntry = await readFile(path.join(vb, 'api/subgraft.mjs'), 'utf8');
+    assert.match(vbEntry, /try \{[\s\S]*?new URL\(req\.url/);
 
     // 4. deploy-frontend: pure static frontend, zero src/server and zero api/
     const fe = path.join(tmp, 'deploy-frontend');
@@ -995,5 +1000,223 @@ test('Workers, Vercel, and Node backend handlers return uncompressed /s/<token> 
     assert.match(pullRes.body.toString('utf8'), /proxy-providers:/);
   } finally {
     await close(apiServer);
+  }
+});
+
+test('createOptimisticSqlDb does not retry deterministic 404/429 errors under concurrent writes while still retrying commit conflicts', async () => {
+  const { createOptimisticSqlDb } = await import('../src/server/storage/http-sql.mjs');
+  let flag = 1;
+  const db = createOptimisticSqlDb({
+    execute: async (sql) => (sql.includes('FROM subgraft_lock') ? [{ flag }] : []),
+    executeBatch: async (queries) => {
+      const [firstSql, firstParams] = queries[0];
+      if (firstSql.includes('CASE WHEN flag = ?')) {
+        if (firstParams[0] !== flag) throw new Error('NOT NULL constraint failed: subgraft_lock.flag');
+        flag++;
+        return queries.map(() => []);
+      }
+      flag++;
+      return queries.map(() => []);
+    },
+  });
+
+  // Deterministic 404 inside run() fails immediately on attempt 1 even when concurrent writers advance flag
+  let attempts404 = 0;
+  await assert.rejects(
+    () => db.transaction(async () => {
+      attempts404++;
+      flag++;
+      throw Object.assign(new Error('发布不存在或管理凭据无效'), { status: 404 });
+    }),
+    (err) => err.status === 404,
+  );
+  assert.equal(attempts404, 1);
+
+  // Deterministic 429 inside run() fails immediately on attempt 1 instead of turning into 503
+  let attempts429 = 0;
+  await assert.rejects(
+    () => db.transaction(async () => {
+      attempts429++;
+      flag++;
+      throw Object.assign(new Error('请求过于频繁，请稍后重试'), { status: 429 });
+    }),
+    (err) => err.status === 429,
+  );
+  assert.equal(attempts429, 1);
+
+  // Optimistic write-commit conflict still retries and succeeds
+  let writeAttempts = 0;
+  const ok = await db.transaction(async (tx) => {
+    writeAttempts++;
+    await tx.all('INSERT INTO demo VALUES (?)', 1);
+    if (writeAttempts === 1) flag++;
+    return 'committed';
+  });
+  assert.equal(ok, 'committed');
+  assert.equal(writeAttempts, 2);
+});
+
+test('handleWorkerScheduled drains more than 12 D1 cleanup jobs via batched subgraft_blob deletion', async () => {
+  const { D1_SCHEMA_STATEMENTS } = await import('../.runtime/worker/d1-schema.mjs');
+  const rawDb = new DatabaseSync(':memory:');
+  rawDb.exec('PRAGMA foreign_keys = ON;');
+  let deleteBlobQueries = 0;
+  const makeStmt = (sql, params = []) => ({
+    sql,
+    params,
+    bind(...next) { return makeStmt(sql, next); },
+    async all() {
+      const stmt = rawDb.prepare(sql);
+      return { results: /^\s*SELECT\b/i.test(sql) ? stmt.all(...params) : (stmt.run(...params), []) };
+    },
+    async first(col) {
+      const row = rawDb.prepare(sql).get(...params);
+      return !row ? null : col ? row[col] : row;
+    },
+    async run() {
+      if (sql.includes('DELETE FROM subgraft_blob')) deleteBlobQueries++;
+      rawDb.prepare(sql).run(...params);
+      return { success: true };
+    },
+  });
+  const fakeD1 = {
+    prepare: (sql) => makeStmt(sql),
+    async batch(stmts) {
+      rawDb.exec('BEGIN');
+      try {
+        const out = [];
+        for (const item of stmts) {
+          const stmt = rawDb.prepare(item.sql);
+          out.push(/^\s*SELECT\b/i.test(item.sql) ? { results: stmt.all(...item.params) } : (stmt.run(...item.params), { results: [] }));
+        }
+        rawDb.exec('COMMIT');
+        return out;
+      } catch (err) {
+        rawDb.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+  const storageKey = 'worker-d1-cleanup-batch-regression-key-32';
+  const env = { DB: fakeD1, SUBGRAFT_PUBLIC: '0', SUBGRAFT_STORAGE_KEY: storageKey };
+  const runtime = { schemaStatements: D1_SCHEMA_STATEMENTS, allowPostgresStorage: false };
+  try {
+    await handleWorkerScheduled(env, runtime);
+    const vault = await openVault({ key: storageKey, driver: 'd1', publicMode: false });
+    const oldDue = Date.now() - 10000;
+    for (let i = 0; i < 55; i++) {
+      const id = String(i).padStart(32, 'c');
+      const objKey = 'subgraft/' + id + '/artifact-' + String(i).padStart(32, 'd') + ':100';
+      const binding = vault.seal({ storage: { type: 'd1', defaultStorage: true } }, id);
+      rawDb.prepare('INSERT INTO subgraft_blob (object_key, part, payload) VALUES (?, 0, ?)').run(objKey, 'sealed');
+      rawDb.prepare('INSERT INTO subgraft_cleanup (id, binding, object_key, due, attempts) VALUES (?, ?, ?, ?, 0)').run(objKey, binding, objKey, oldDue + i);
+    }
+
+    await handleWorkerScheduled(env, runtime);
+    assert.equal(rawDb.prepare('SELECT COUNT(*) AS c FROM subgraft_cleanup').get().c, 0);
+    assert.equal(rawDb.prepare('SELECT COUNT(*) AS c FROM subgraft_blob').get().c, 0);
+    assert.equal(deleteBlobQueries, 2);
+  } finally {
+    rawDb.close();
+  }
+});
+
+test('prepared Worker proxy-utils initializes safely at startup under strict global-scope rules and Worker CORS headers survive preflight/runtime errors', async () => {
+  const vm = await import('node:vm');
+  const { D1_SCHEMA_STATEMENTS } = await import('../.runtime/worker/d1-schema.mjs');
+  const proxyCode = (await readFile(new URL('../.runtime/worker/proxy-utils.mjs', import.meta.url), 'utf8'))
+    .replace('export function initializeUtilities()', 'function initializeUtilities()') + '\n({ first: initializeUtilities(), second: initializeUtilities() });';
+
+  let inGlobalScope = true;
+  const sandbox = {
+    ...globalThis,
+    Math: new Proxy(Math, {
+      get(target, prop) {
+        if (prop === 'random' && inGlobalScope) {
+          return () => { throw new Error('Disallowed Math.random in global scope'); };
+        }
+        return Reflect.get(target, prop);
+      },
+    }),
+    setTimeout: () => { if (inGlobalScope) throw new Error('Disallowed setTimeout in global scope'); },
+    setInterval: () => { if (inGlobalScope) throw new Error('Disallowed setInterval in global scope'); },
+    fetch: () => { if (inGlobalScope) throw new Error('Disallowed fetch in global scope'); },
+    crypto: new Proxy(globalThis.crypto, {
+      get(target, prop) {
+        if (inGlobalScope && (prop === 'getRandomValues' || prop === 'randomUUID')) {
+          throw new Error('Disallowed crypto.' + prop + ' in global scope');
+        }
+        const val = Reflect.get(target, prop);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    }),
+    URL, URLSearchParams, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, DataView,
+    Buffer, atob, btoa, structuredClone, Headers, Request, Response,
+    Promise, Object, Array, Map, Set, WeakMap, WeakSet, RegExp, Error, TypeError, RangeError, SyntaxError,
+    JSON, Number, String, Boolean, Symbol, BigInt, Proxy, Reflect, Intl,
+    parseInt, parseFloat, isNaN, isFinite, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent,
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+
+  const { first, second } = vm.runInNewContext(proxyCode, sandbox);
+  inGlobalScope = false;
+  assert.equal(first, second, 'initializeUtilities() must return the startup-cached instance');
+  assert.equal(typeof first.parse, 'function');
+  assert.equal(typeof first.produce, 'function');
+  const parsed = first.parse('proxies:\n  - { name: "HK 01", type: trojan, server: hk.example.com, port: 443, password: pw }');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].name, 'HK 01');
+
+  // Verify Worker OPTIONS preflight includes Access-Control-Max-Age and CORS headers survive unexpected errors
+  const d1 = createFakeD1();
+  const runtime = {
+    initializeUtilities: () => first,
+    schemaStatements: D1_SCHEMA_STATEMENTS,
+    allowPostgresStorage: false,
+  };
+  const env = {
+    DB: d1,
+    SUBGRAFT_PUBLIC: '0',
+    SUBGRAFT_ALLOWED_ORIGINS: 'https://sub.example.top',
+    SUBGRAFT_STORAGE_KEY: 'worker-cors-resilience-secret-key-at-least-32-chars',
+  };
+  try {
+    const preflight = await handleWorkerApiRequest(
+      new Request('https://api.workers.dev/api/source', {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://sub.example.top',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'content-type, accept-language, x-subgraft-browser',
+        },
+      }),
+      env,
+      runtime,
+    );
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://sub.example.top');
+    assert.equal(preflight.headers.get('access-control-max-age'), '600');
+    assert.equal(preflight.headers.get('vary'), 'Origin');
+
+    // Non-Error crash during request handling must still return JSON with CORS headers
+    const throwingBodyRequest = new Request('https://api.workers.dev/api/source', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://sub.example.top',
+        'Content-Type': 'application/json',
+      },
+      body: new ReadableStream({
+        start(controller) {
+          controller.error('non-error-string-failure');
+        },
+      }),
+      duplex: 'half',
+    });
+    const crashed = await handleWorkerApiRequest(throwingBodyRequest, env, runtime);
+    assert.ok(crashed.status >= 400);
+    assert.equal(crashed.headers.get('access-control-allow-origin'), 'https://sub.example.top');
+  } finally {
+    d1.close?.();
   }
 });

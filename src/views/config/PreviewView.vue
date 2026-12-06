@@ -52,7 +52,10 @@ const errorIssues = computed(() =>
 const warnings = computed(() => store.state.compileResult?.warnings || []);
 const previewMode = computed(() => store.state.compileResult?.mode || "template");
 const canEdit = computed(
-  () => Boolean(store.state.compileResult?.text) && !errors.value.length,
+  () =>
+    !store.state.compileBusy &&
+    Boolean(store.state.compileResult?.text) &&
+    !errors.value.length,
 );
 
 function switchPreviewMode(mode) {
@@ -72,6 +75,7 @@ function openEditModal() {
 }
 
 async function onCopy() {
+  if (!canEdit.value) return;
   try {
     await store.copyConfig();
   } catch (err) {
@@ -80,6 +84,7 @@ async function onCopy() {
 }
 
 function onDownload() {
+  if (!canEdit.value) return;
   try {
     store.downloadConfig();
   } catch (err) {

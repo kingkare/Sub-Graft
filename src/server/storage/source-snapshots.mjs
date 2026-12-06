@@ -135,8 +135,19 @@ export function createSourceSnapshots(options, charge, checkCapacity) {
       });
       return { ...value, key, version: lease };
     })().catch(async (error) => {
-      await db.all('UPDATE subgraft_source_snapshot SET lease = ?, lease_until = 0 WHERE id = ? AND lease = ?', '', key, lease)
-        .catch(() => {});
+      await db.transaction(async (tx) => {
+        await tx.all(
+          "DELETE FROM subgraft_source_snapshot WHERE id = ? AND lease = ? AND version = ''",
+          key,
+          lease,
+        );
+        await tx.all(
+          'UPDATE subgraft_source_snapshot SET lease = ?, lease_until = 0 WHERE id = ? AND lease = ?',
+          '',
+          key,
+          lease,
+        );
+      }).catch(() => {});
       throw error;
     }).finally(() => {
       active.delete(lease);
@@ -147,7 +158,7 @@ export function createSourceSnapshots(options, charge, checkCapacity) {
 
   async function cleanup(tx, now) {
     const expired = await tx.all(
-      'SELECT id, payload FROM subgraft_source_snapshot WHERE updated <= ? AND lease_until <= ? LIMIT 50',
+      "SELECT id, payload FROM subgraft_source_snapshot WHERE (updated <= ? OR version = '') AND lease_until <= ? LIMIT 50",
       now - retention, now,
     );
     if (!expired.length) return;

@@ -3,6 +3,32 @@
   "templateName": "完整分流+去广告",
   "rules": [
     {
+      "name": "",
+      "enabled": true,
+      "type": "all",
+      "values": "",
+      "sources": [],
+      "policy": "",
+      "action": "sniff"
+    },
+    {
+      "name": "dns",
+      "enabled": true,
+      "type": "protocol",
+      "values": "dns",
+      "sources": [],
+      "policy": "",
+      "action": "hijack-dns"
+    },
+    {
+      "name": "",
+      "enabled": true,
+      "type": "custom",
+      "values": "{\n  \"type\": \"logical\",\n  \"mode\": \"and\",\n  \"rules\": [\n    {\n      \"network\": \"icmp\"\n    },\n    {\n      \"ip_cidr\": [\n        \"172.18.0.1/30\",\n        \"fdfe:dcba:9876::1/126\"\n      ]\n    }\n  ],\n  \"action\": \"reject\",\n  \"method\": \"drop\"\n}",
+      "sources": [],
+      "policy": "DIRECT"
+    },
+    {
       "name": "GeoSite-Private / GeoIP-Private",
       "enabled": true,
       "type": "ruleset",
@@ -405,6 +431,15 @@
       ],
       "policy": "🟣 Default",
       "action": ""
+    },
+    {
+      "name": "",
+      "enabled": true,
+      "type": "all",
+      "values": "",
+      "sources": [],
+      "policy": "",
+      "action": "resolve"
     },
     {
       "name": "GeoIP-Private",
@@ -1401,46 +1436,5 @@
       ],
       "default_http_client": "🟣 Default"
     }
-  },
-  "nativeRouteAnchors": [
-    {
-      "after": 0,
-      "rule": {
-        "action": "sniff"
-      }
-    },
-    {
-      "after": 0,
-      "rule": {
-        "protocol": "dns",
-        "action": "hijack-dns"
-      }
-    },
-    {
-      "after": 0,
-      "rule": {
-        "type": "logical",
-        "mode": "and",
-        "rules": [
-          {
-            "network": "icmp"
-          },
-          {
-            "ip_cidr": [
-              "172.18.0.1/30",
-              "fdfe:dcba:9876::1/126"
-            ]
-          }
-        ],
-        "action": "reject",
-        "method": "drop"
-      }
-    },
-    {
-      "after": 24,
-      "rule": {
-        "action": "resolve"
-      }
-    }
-  ]
+  }
 }

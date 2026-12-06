@@ -16,10 +16,18 @@ export function useSlidingIndicator(containerRef, getActiveEl, deps = () => []) 
   const style = ref({});
 
   let hasMeasured = false;
+  let lastRect = null;
   let disposed = false;
   let ro = null;
   let observedActive = null;
   let frameId = 0;
+
+  function cancelPendingFrame() {
+    if (frameId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(frameId);
+    }
+    frameId = 0;
+  }
 
   function observeActiveEl(active) {
     if (!ro || observedActive === active) return;
@@ -36,23 +44,41 @@ export function useSlidingIndicator(containerRef, getActiveEl, deps = () => []) 
     if (!container || !active || !active.offsetWidth || !active.offsetHeight) {
       visible.value = false;
       hasMeasured = false;
+      lastRect = null;
+      return;
+    }
+
+    const left = active.offsetLeft;
+    const top = active.offsetTop;
+    const width = active.offsetWidth;
+    const height = active.offsetHeight;
+    if (
+      hasMeasured &&
+      lastRect !== null &&
+      lastRect.left === left &&
+      lastRect.top === top &&
+      lastRect.width === width &&
+      lastRect.height === height
+    ) {
       return;
     }
 
     const nextStyle = {
-      width: `${active.offsetWidth}px`,
-      height: `${active.offsetHeight}px`,
-      transform: `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`,
+      width: `${width}px`,
+      height: `${height}px`,
+      transform: `translate3d(${left}px, ${top}px, 0)`,
     };
 
     const shouldAnimate = allowAnimate && hasMeasured && !prefersReducedMotion();
+    cancelPendingFrame();
     animate.value = shouldAnimate;
     style.value = nextStyle;
     visible.value = true;
     hasMeasured = true;
-    if (!shouldAnimate) {
-      cancelAnimationFrame(frameId);
+    lastRect = { left, top, width, height };
+    if (!shouldAnimate && typeof requestAnimationFrame === "function") {
       frameId = requestAnimationFrame(() => {
+        frameId = 0;
         if (!disposed && hasMeasured && !prefersReducedMotion()) {
           animate.value = true;
         }
@@ -93,7 +119,7 @@ export function useSlidingIndicator(containerRef, getActiveEl, deps = () => []) 
 
   onBeforeUnmount(() => {
     disposed = true;
-    cancelAnimationFrame(frameId);
+    cancelPendingFrame();
     ro?.disconnect();
     ro = null;
     observedActive = null;

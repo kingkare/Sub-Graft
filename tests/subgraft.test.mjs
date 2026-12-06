@@ -481,7 +481,7 @@ test("restoring the selected template preserves project sources and nodes, and i
   store.state.project.subscriptions = [{ url: "https://example.test/sub" }];
   store.state.project.clients.loon.rules = [{ name: "Unrelated rule" }];
   Object.assign(store.state, {
-    committedPreview: { text: "old output" },
+    compileResult: { text: "old output" },
     previewEdited: true,
     previewDraft: "old output",
   });
@@ -499,7 +499,7 @@ test("restoring the selected template preserves project sources and nodes, and i
     assert.deepEqual(store.state.project.clients.loon.rules, [
       { name: "Unrelated rule" },
     ]);
-    assert.equal(store.state.committedPreview, undefined);
+    assert.equal(store.state.compileResult, null);
     assert.equal(store.state.previewDraft, "");
     assert.equal(store.state.previewEdited, false);
   } finally {
@@ -2409,4 +2409,1127 @@ test("app-info exposes package.json version, version tag formatting, and project
   assert.equal(appInfo.APP_REPO_URL, "https://github.com/Fallensakura715/Sub-Graft");
   assert.equal(appInfo.APP_README_URL, "https://github.com/Fallensakura715/Sub-Graft#readme");
   assert.match(viteCfg, /__SUBGRAFT_VERSION__/);
+});
+
+test("custom JSON rules and fragments summarize cleanly instead of displaying a bare brace", async () => {
+  const { customRuleMeta, fragmentDisplayName, ruleDisplayName } = await import("../src/utils/format-label.js");
+  const logicalRule = {
+    ...newRule(),
+    type: "custom",
+    name: "",
+    values: JSON.stringify(
+      {
+        type: "logical",
+        mode: "and",
+        rules: [
+          { network: "icmp" },
+          { ip_cidr: ["172.18.0.1/30", "fdfe:dcba:9876::1/126"] },
+        ],
+        action: "reject",
+        method: "drop",
+      },
+      null,
+      2,
+    ),
+  };
+  assert.equal(ruleDisplayName(logicalRule, "singbox", "rules", "zh-CN"), "logical (AND)");
+  assert.deepEqual(customRuleMeta(logicalRule, "singbox", "rules", "zh-CN"), {
+    preview: "network: icmp & ip_cidr: 172.18.0.1/30, fdfe:dcba:9876::1/126",
+    targetBadge: "reject · drop",
+  });
+
+  const xrayTunRule = {
+    ...newRule(),
+    type: "custom",
+    name: "",
+    values: JSON.stringify({ inboundTag: ["tun-in"], port: 53, outboundTag: "dns-out" }, null, 2),
+  };
+  assert.equal(ruleDisplayName(xrayTunRule, "xray", "rules", "zh-CN"), "inboundTag: tun-in, port: 53");
+  assert.equal(customRuleMeta(xrayTunRule, "xray", "rules", "zh-CN").targetBadge, "dns-out");
+
+  const clashAndRule = {
+    ...newRule(),
+    type: "custom",
+    name: "AND",
+    values: "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+  };
+  assert.deepEqual(customRuleMeta(clashAndRule, "clash", "rules", "zh-CN"), {
+    preview: "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+    targetBadge: "REJECT",
+  });
+
+  assert.equal(
+    fragmentDisplayName({ name: "", values: JSON.stringify({ type: "wireguard", tag: "wg-ep" }, null, 2) }),
+    "wg-ep",
+  );
+});
+
+test("editing or clearing URL subscription nodes supports Undo/Redo without resurrecting cleared live nodes (#11)", async (t) => {
+  const saved = new Map();
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, String(value)),
+      removeItem: (key) => saved.delete(key),
+    },
+  });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete globalThis.localStorage;
+  });
+
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  store.state.project.clients.clash = createPreset("clash", "simple");
+  store.state.project.clients.clash.inlineNodes = true;
+  store.markClientHydrated("clash");
+  store.state.project.subscriptions = [
+    { id: "sub1", name: "Alpha", url: "https://nodes.example/alpha" },
+  ];
+  store.save({ immediatePersist: true });
+
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).endsWith("/api/health")) {
+      return Response.json({ ok: true, version: 2 });
+    }
+    if (String(url).endsWith("/api/source")) {
+      return Response.json({
+        entries: [
+          {
+            id: "sub1",
+            updatedAt: "2026-12-06T00:00:00.000Z",
+            info: { upload: 10, download: 20, total: 1000 },
+            conversions: {
+              clash: {
+                nodes: [
+                  { name: "Live-HK", type: "ss", server: "198.51.100.1", port: 443, cipher: "aes-128-gcm", password: "pw" },
+                ],
+                warnings: [],
+              },
+            },
+          },
+        ],
+      });
+    }
+    throw Error("Unexpected fetch: " + url);
+  });
+
+  // Hydrate live nodes via /api/source (does not call save())
+  await store.refreshSources();
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["Live-HK"]);
+
+  // 1. Edit URL subscription nodes to Edited-A, then Edited-B (same count = 1)
+  const yamlA = "proxies:\n  - { name: Edited-A, type: ss, server: 198.51.100.2, port: 443, cipher: aes-128-gcm, password: pw }\n";
+  const yamlB = "proxies:\n  - { name: Edited-B, type: ss, server: 198.51.100.3, port: 443, cipher: aes-128-gcm, password: pw }\n";
+  await store.saveNodesFromEditor(yamlA, 0, { mode: "view", client: "clash" });
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["Edited-A"]);
+  assert.equal(store.state.project.subscriptions[0].liveNodesByClient, undefined);
+
+  await store.saveNodesFromEditor(yamlB, 0, { mode: "view", client: "clash" });
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["Edited-B"]);
+
+  // Undo Edited-B -> Edited-A (must NOT revert to latest cache or resurrect Live-HK)
+  assert.equal(store.undo(), true);
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["Edited-A"]);
+  assert.equal(store.state.project.subscriptions[0].liveNodesByClient, undefined);
+
+  // Undo Edited-A -> pre-edit Live-HK
+  assert.equal(store.undo(), true);
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["Live-HK"]);
+  assert.equal(store.state.project.subscriptions[0].nodeCounts.clash, 1);
+
+  // Redo -> Edited-A -> Edited-B
+  assert.equal(store.redo(), true);
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["Edited-A"]);
+  assert.equal(store.redo(), true);
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["Edited-B"]);
+
+  // 2. Clear URL subscription nodes, then make an unrelated edit, then Undo:
+  // cleared nodes MUST remain empty and NOT resurrect Live-HK!
+  await store.saveNodesFromEditor("", 0, { mode: "view", client: "clash" });
+  assert.deepEqual(store.state.project.clients.clash.nodes, []);
+  assert.equal(store.state.project.subscriptions[0].nodeCounts.clash, 0);
+
+  store.cfg.value.logLevel = "debug";
+  store.save({ markCustom: true, immediatePersist: true });
+  assert.equal(store.undo(), true);
+  assert.equal(store.cfg.value.logLevel, "info");
+  assert.deepEqual(store.state.project.clients.clash.nodes, []);
+  assert.equal(store.state.project.subscriptions[0].liveNodesByClient, undefined);
+  assert.equal(store.state.project.subscriptions[0].nodeCounts.clash, 0);
+
+  // Undo the clear itself -> restores Edited-B
+  assert.equal(store.undo(), true);
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["Edited-B"]);
+
+  // Verify localStorage still strips subscription URLs and nodes
+  const persisted = JSON.parse(saved.get(STORAGE_KEY));
+  assert.equal(persisted.subscriptions[0].url, "");
+  assert.deepEqual(persisted.subscriptions[0].nodesByClient, {});
+  assert.equal(persisted.subscriptions[0].liveNodesByClient, undefined);
+});
+
+test("repository browser separates default folder cache from explicit root and supports forced reload at root (#12)", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  store.state.repoId = "meta";
+
+  const requestedUrls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const u = String(url);
+    requestedUrls.push(u);
+    const parsed = new URL(u, "https://subgraft.example");
+    const hasFolder = parsed.searchParams.has("folder");
+    const folder = parsed.searchParams.get("folder");
+    if (!hasFolder || folder === "geo/geosite") {
+      return Response.json({
+        folder: "geo/geosite",
+        folders: [],
+        files: [{ name: "cn.mrs", path: "geo/geosite/cn.mrs", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs", ext: "mrs" }],
+      });
+    }
+    if (folder === "") {
+      return Response.json({
+        folder: "",
+        folders: [{ name: "geo", path: "geo" }, { name: "asn", path: "asn" }],
+        files: [],
+      });
+    }
+    throw Error("Unexpected folder: " + folder);
+  });
+
+  // Initial load requests default folder (no folder param) -> returns geo/geosite
+  await store.loadRepo();
+  assert.equal(store.state.repoFolder, "geo/geosite");
+  assert.equal(store.state.repoFiles.length, 1);
+  assert.equal(requestedUrls.at(-1), "/api/rules?repo=meta");
+
+  // Navigating to explicit root ("__root__") MUST NOT hit geo/geosite cache
+  store.state.repoFolder = "__root__";
+  await store.loadRepo();
+  assert.equal(store.state.repoFolder, "");
+  assert.equal(store.state.repoFolders.length, 2);
+  assert.equal(requestedUrls.at(-1), "/api/rules?repo=meta&folder=");
+
+  // Navigating back to geo/geosite and back to root hits respective caches (0 extra calls)
+  const callsBeforeCache = requestedUrls.length;
+  store.state.repoFolder = "geo/geosite";
+  await store.loadRepo();
+  assert.equal(store.state.repoFolder, "geo/geosite");
+  store.state.repoFolder = "__root__";
+  await store.loadRepo();
+  assert.equal(store.state.repoFolder, "");
+  assert.equal(requestedUrls.length, callsBeforeCache);
+
+  // Forced refresh while already at root (repoFolder === "", repoLoaded === "meta") bypasses cache & stays at root
+  await store.loadRepo({ force: true });
+  assert.equal(requestedUrls.length, callsBeforeCache + 1);
+  assert.equal(requestedUrls.at(-1), "/api/rules?repo=meta&folder=");
+  assert.equal(store.state.repoFolder, "");
+});
+
+test("useSlidingIndicator keeps sliding animation when ResizeObserver fires on newly observed active element (#16)", async () => {
+  const { createApp, defineComponent, h, nextTick, ref } = await import("vue");
+  const { useSlidingIndicator } = await import("../src/composables/use-sliding-indicator.js");
+
+  const origRO = globalThis.ResizeObserver;
+  const origRAF = globalThis.requestAnimationFrame;
+  const origCAF = globalThis.cancelAnimationFrame;
+  const rafQueue = [];
+  let roCallback = null;
+  class MockResizeObserver {
+    constructor(cb) {
+      roCallback = cb;
+      this.observed = new Set();
+    }
+    observe(el) {
+      this.observed.add(el);
+      // Simulate browser initial ResizeObserver callback before paint
+      queueMicrotask(() => {
+        if (this.observed.has(el)) roCallback?.([{ target: el }]);
+      });
+    }
+    unobserve(el) {
+      this.observed.delete(el);
+    }
+    disconnect() {
+      this.observed.clear();
+    }
+  }
+  globalThis.ResizeObserver = MockResizeObserver;
+  globalThis.requestAnimationFrame = (cb) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+  globalThis.cancelAnimationFrame = () => {};
+
+  try {
+    const activeIdx = ref(0);
+    const items = [
+      { offsetLeft: 4, offsetTop: 4, offsetWidth: 80, offsetHeight: 32 },
+      { offsetLeft: 88, offsetTop: 4, offsetWidth: 96, offsetHeight: 32 },
+    ];
+    const containerRef = ref({});
+    let indicator;
+    const Comp = defineComponent({
+      setup() {
+        indicator = useSlidingIndicator(containerRef, () => items[activeIdx.value], () => [activeIdx.value]);
+        return () => h("div");
+      },
+    });
+    const app = createApp(Comp);
+    const fakeRoot = { innerHTML: "", nodeType: 1, childNodes: [], insertBefore() {}, appendChild() {}, removeChild() {} };
+    // Use renderless setup via effect scope instead of DOM mount if document unavailable
+    void app;
+    void fakeRoot;
+    const { effectScope } = await import("vue");
+    // Mount inside a minimal custom renderer so onMounted fires reliably in Node
+    const { createRenderer } = await import("vue");
+    const renderer = createRenderer({
+      patchProp() {},
+      insert() {},
+      remove() {},
+      createElement: () => ({}),
+      createText: () => ({}),
+      createComment: () => ({}),
+      setText() {},
+      setElementText() {},
+      parentNode: () => null,
+      nextSibling: () => null,
+    });
+    const host = {};
+    renderer.render(h(Comp), host);
+
+    await nextTick();
+    await Promise.resolve();
+    assert.equal(indicator.visible.value, true);
+    assert.equal(indicator.animate.value, false, "initial mount snaps without animating from (0,0)");
+    // Flush rAF after initial snap
+    while (rafQueue.length) rafQueue.shift()();
+    assert.equal(indicator.animate.value, true);
+
+    // Switch active tab: ResizeObserver initial notification fires before paint
+    activeIdx.value = 1;
+    await nextTick();
+    await nextTick();
+    const styleRefBeforeRo = indicator.style.value;
+    await Promise.resolve(); // Let ResizeObserver microtask fire
+    assert.equal(indicator.animate.value, true, "RO initial observe must NOT cancel sliding animation");
+    assert.equal(indicator.style.value, styleRefBeforeRo, "no-op RO callback must NOT rewrite style object");
+    assert.equal(indicator.style.value.transform, "translate3d(88px, 4px, 0)");
+
+    // Genuine resize changes geometry and snaps with animate = false
+    items[1].offsetWidth = 120;
+    roCallback([{ target: items[1] }]);
+    assert.equal(indicator.animate.value, false, "genuine resize snaps without transition");
+    assert.equal(indicator.style.value.width, "120px");
+    while (rafQueue.length) rafQueue.shift()();
+    assert.equal(indicator.animate.value, true);
+
+    renderer.render(null, host);
+  } finally {
+    globalThis.ResizeObserver = origRO;
+    globalThis.requestAnimationFrame = origRAF;
+    globalThis.cancelAnimationFrame = origCAF;
+  }
+});
+
+test("leaving preview cancels debounced compileTimer so user is not yanked back to preview (#30)", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  store.state.project.clients.clash = createPreset("clash", "simple");
+  store.markClientHydrated("clash");
+
+  store.navigate("config", "preview");
+  await store.generatePreview("template", false);
+  assert.equal(store.state.appView, "config");
+  assert.equal(store.state.page, "preview");
+
+  // Mutate and save on preview page -> schedules 120ms compileTimer
+  store.cfg.value.logLevel = "debug";
+  store.save({ markCustom: true });
+
+  // Immediately navigate away before debounce fires
+  store.navigate("config", "rules");
+  assert.equal(store.state.appView, "config");
+  assert.equal(store.state.page, "rules");
+
+  // Wait past debounce window (120ms/250ms)
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(store.state.appView, "config");
+  assert.equal(store.state.page, "rules");
+
+  // Same when navigating to convert view
+  store.navigate("config", "preview");
+  store.cfg.value.logLevel = "info";
+  store.save({ markCustom: true });
+  store.navigate("convert");
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(store.state.appView, "convert");
+});
+
+test("async template switch raced with switchClient preserves new client hydration and avoids wrong modal/toast (#31)", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+
+  let resolveClashRouting;
+  t.mock.method(globalThis, "fetch", async (path) => {
+    if (path === "/presets/clash-routing.json") {
+      return await new Promise((resolve) => {
+        resolveClashRouting = () => resolve(Response.json(createPreset("clash", "routing")));
+      });
+    }
+    if (path === "/presets/loon-simple.json") {
+      return Response.json(createPreset("loon", "simple"));
+    }
+    throw Error("Unexpected fetch: " + path);
+  });
+
+  store.state.appView = "config";
+  store.openModal("templates", "选择模板");
+  const pendingCreate = store.createFromTemplate("routing");
+
+  // Before clash-routing resolves, user switches to unhydrated loon and opens a different modal
+  store.switchClient("loon");
+  store.openModal("source", "添加订阅");
+  store.dismissToast();
+
+  // Resolve clash-routing while loon is active
+  resolveClashRouting();
+  await pendingCreate;
+
+  // Loon modal & view must NOT be closed/clobbered, and loon must still hydrate its preset
+  assert.equal(store.state.project.client, "loon");
+  assert.equal(store.state.modal.open, true);
+  assert.equal(store.state.modal.kind, "source");
+  assert.equal(store.state.toast.visible, false);
+  assert.equal(store.state.project.clients.clash.templateId, "custom");
+
+  // Wait for loon hydration to complete (or trigger explicitly)
+  await store.hydrateInitialPreset("loon");
+  assert.ok(store.state.project.clients.loon.rules.length > 0, "loon preset hydration must NOT be permanently cancelled");
+});
+
+test("hydrateInitialPreset does not swallow pending typing or allow Undo to wipe a hydrated client (#32)", async (t) => {
+  const prevStorage = globalThis.localStorage;
+  const data = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => data.set(k, String(v)),
+    removeItem: (k) => data.delete(k),
+  };
+  t.after(() => {
+    globalThis.localStorage = prevStorage;
+  });
+
+  let resolveLoon;
+  t.mock.method(globalThis, "fetch", async (path) => {
+    if (path === "/presets/clash-simple.json") {
+      return Response.json(createPreset("clash", "simple"));
+    }
+    if (path === "/presets/loon-simple.json") {
+      return await new Promise((resolve) => {
+        resolveLoon = () => resolve(Response.json(createPreset("loon", "simple")));
+      });
+    }
+    if (path === "/presets/singbox-simple.json") {
+      return Response.json(createPreset("singbox", "simple"));
+    }
+    throw Error("Unexpected fetch: " + path);
+  });
+
+  // Part A: Pending typing debounce (historyTimer) must NOT be swallowed by hydrateInitialPreset
+  const storeA = createSubGraftStore();
+  t.after(() => storeA.dispose());
+  await storeA.hydrateInitialPreset("clash");
+  const loonHydration = storeA.hydrateInitialPreset("loon");
+  storeA.state.project.name = "UserTypedName";
+  storeA.saveTyping("project-name");
+  assert.equal(storeA.state.canUndo, false);
+
+  resolveLoon();
+  await loonHydration;
+  assert.ok(storeA.state.project.clients.loon.rules.length > 0);
+  // Undo flushes pending typing and reverts name while keeping loon hydrated!
+  assert.equal(storeA.undo(), true);
+  assert.equal(storeA.state.project.name, "SubGraft");
+  assert.ok(storeA.state.project.clients.loon.rules.length > 0, "Undo must keep hydrated loon preset intact");
+
+  // Part B: Hydrating a second client when Undo stack already exists must NOT wipe it on Undo
+  const storeB = createSubGraftStore();
+  t.after(() => storeB.dispose());
+  await storeB.hydrateInitialPreset("clash");
+  storeB.cfg.value.logLevel = "debug";
+  storeB.save({ markCustom: true });
+  assert.equal(storeB.state.canUndo, true);
+
+  storeB.switchClient("singbox");
+  await storeB.hydrateInitialPreset("singbox");
+  const initialSingboxRules = storeB.state.project.clients.singbox.rules.length;
+  assert.ok(initialSingboxRules > 0);
+
+  // Edit singbox then Undo -> must revert ONLY the singbox edit, NOT wipe singbox to empty
+  storeB.cfg.value.logLevel = "debug";
+  storeB.save({ markCustom: true });
+  assert.equal(storeB.undo(), true);
+  assert.equal(storeB.state.project.clients.singbox.rules.length, initialSingboxRules);
+  assert.notEqual(storeB.state.project.clients.singbox.logLevel, "debug");
+
+  // Undo again (reverts clash edit) -> singbox STILL stays hydrated!
+  assert.equal(storeB.undo(), true);
+  assert.equal(storeB.state.project.clients.clash.logLevel, "info");
+  assert.equal(storeB.state.project.clients.singbox.rules.length, initialSingboxRules);
+});
+
+test("claimPublication computes per-client synced versions from each client's own server sources (#33)", async (t) => {
+  const saved = new Map();
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, String(value)),
+      removeItem: (key) => saved.delete(key),
+    },
+  });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete globalThis.localStorage;
+  });
+
+  const token = "k".repeat(32);
+  const sub1 = { id: "sub1", name: "Sub1", url: "https://nodes.example/1" };
+  const sub2 = { id: "sub2", name: "Sub2", url: "https://nodes.example/2" };
+  const clashCfg = createPreset("clash", "simple");
+  const loonCfg = createPreset("loon", "simple");
+
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).endsWith("/api/publish/workspace")) {
+      return Response.json({
+        clients: ["clash", "loon"],
+        drafts: {
+          clash: {
+            client: "clash",
+            config: structuredClone(clashCfg),
+            sources: [sub1, sub2],
+            url: "https://subgraft.example/s/" + "1".repeat(32),
+            storage: "default",
+            version: 2,
+          },
+          // Loon is outdated on server: only has [sub1], missing sub2
+          loon: {
+            client: "loon",
+            config: structuredClone(loonCfg),
+            sources: [sub1],
+            url: "https://subgraft.example/s/" + "2".repeat(32),
+            storage: "default",
+            version: 1,
+          },
+        },
+      });
+    }
+    throw Error("Unexpected fetch: " + url);
+  });
+
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  await store.claimPublication(token);
+
+  assert.equal(store.state.project.subscriptions.length, 2);
+  assert.equal(store.hasUnpublishedChangesFor("clash"), false, "up-to-date client must stay clean");
+  assert.equal(store.hasUnpublishedChangesFor("loon"), true, "outdated client missing sub2 must be flagged dirty");
+  assert.deepEqual(store.updatablePublishedClients.value.map(([id]) => id), ["loon"]);
+});
+
+test("publishAllPublished aborts cleanly on mid-batch backend switch and skips already-clean clients (#34)", async (t) => {
+  const saved = new Map();
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, String(value)),
+      removeItem: (key) => saved.delete(key),
+    },
+  });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete globalThis.localStorage;
+  });
+
+  const token = "m".repeat(32);
+  const backendA = "https://backend-a.example";
+  const backendB = "https://backend-b.example";
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  store.state.project.backend = backendA;
+  store.state.project.clients.clash = createPreset("clash", "simple");
+  store.state.project.clients.loon = createPreset("loon", "simple");
+  store.state.project.clients.quantumultx = createPreset("quantumultx", "simple");
+  store.state.project.clients.xray = createPreset("xray", "simple");
+  store.markAllHydrated();
+
+  const publishTargets = [];
+  const batchGates = [];
+  let batchHold = false;
+  let threeStartedResolve;
+  const threeStarted = new Promise((r) => { threeStartedResolve = r; });
+
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : undefined;
+    if (String(url).endsWith("/api/publish")) {
+      publishTargets.push({ url: String(url), client: body.client });
+      if (batchHold) {
+        const gate = new Promise((r) => { batchGates.push(r); });
+        if (batchGates.length === 3) threeStartedResolve();
+        await gate;
+      }
+      return Response.json({
+        managementToken: token,
+        url: String(url).replace("/api/publish", "/s/" + body.client.padEnd(32, "a").slice(0, 32)),
+        storage: "default",
+        version: 1,
+        workspace: true,
+      });
+    }
+    throw Error("Unexpected fetch: " + url);
+  });
+
+  // Publish 4 clients on backendA (batch concurrency = 3, so 4th client waits in queue)
+  for (const client of ["clash", "loon", "quantumultx", "xray"]) {
+    await store.publishConfig(undefined, undefined, { client, silent: true });
+  }
+
+  // Case 1: onlyDirty: false when ALL clients are clean -> must NOT push skipped clients into updated!
+  const cleanRes = await store.publishAllPublished({ onlyDirty: false });
+  assert.deepEqual(cleanRes.updated, []);
+  assert.deepEqual(cleanRes.failed, []);
+
+  // Case 2: Make all 4 dirty, hold the first 3 concurrent publishes, switch backend before 4th (xray) starts
+  for (const client of ["clash", "loon", "quantumultx", "xray"]) {
+    store.state.project.clients[client].logLevel = "debug";
+  }
+  store.save({ markCustom: true });
+  batchHold = true;
+  const batchPromise = store.publishAllPublished();
+  await threeStarted;
+  store.state.project.backend = backendB;
+  while (batchGates.length) batchGates.shift()();
+  const res = await batchPromise;
+
+  // No publish request may ever have targeted backendB!
+  assert.equal(publishTargets.some((p) => p.url.startsWith(backendB)), false);
+  // Quantumult X (4th in CLIENTS order, queued after switch) must be in failed, NOT falsely in updated
+  assert.ok(res.failed.some((item) => item.client === "quantumultx"));
+  assert.equal(res.updated.some((item) => item.client === "quantumultx"), false);
+});
+
+test("syncPublication/syncWorkspace early return preserves syncing flag for active concurrent sync (#35)", async (t) => {
+  const saved = new Map();
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, String(value)),
+      removeItem: (key) => saved.delete(key),
+    },
+  });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete globalThis.localStorage;
+  });
+
+  const token = "w".repeat(32);
+  saved.set("subgraft-publications-v2", JSON.stringify({
+    [JSON.stringify(["workspace", ""])]: { managementToken: token },
+    [JSON.stringify(["clash", ""])]: { url: "https://subgraft.example/s/" + "z".repeat(32), managementToken: token, storage: "default" },
+  }));
+
+  let resolveWs;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).endsWith("/api/publish/workspace")) {
+      return await new Promise((resolve) => {
+        resolveWs = () =>
+          resolve(Response.json({
+            clients: ["clash"],
+            drafts: {
+              clash: {
+                client: "clash",
+                config: createPreset("clash", "simple"),
+                sources: [],
+                url: "https://subgraft.example/s/" + "z".repeat(32),
+                storage: "default",
+                version: 1,
+              },
+            },
+          }));
+      });
+    }
+    throw Error("Unexpected fetch: " + url);
+  });
+
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+
+  // Start syncWorkspace -> syncing becomes true
+  const wsPromise = store.syncWorkspace({ force: true });
+  assert.equal(store.syncing.value, true);
+
+  // Switch to unpublished client loon on SAME backend and call syncPublication (hits early return)
+  store.switchClient("loon");
+  await store.syncPublication();
+  assert.equal(store.syncing.value, true, "early return must NOT clear syncing while valid syncWorkspace is still running");
+
+  resolveWs();
+  await wsPromise;
+  assert.equal(store.syncing.value, false);
+
+  // Start another syncWorkspace, then switch to an unlinked backend -> early return MUST clear stale syncing
+  store.switchClient("clash");
+  const wsPromise2 = store.syncWorkspace({ force: true });
+  assert.equal(store.syncing.value, true);
+  store.state.project.backend = "https://unlinked.example";
+  await store.syncWorkspace({ force: true });
+  assert.equal(store.syncing.value, false, "switching to an unlinked backend invalidates stale sync");
+  resolveWs();
+  await wsPromise2;
+  assert.equal(store.syncing.value, false);
+});
+
+test("useDragSort cleans up floating DOM and is-drag-committing state if onCommit throws (#36)", async () => {
+  const { createRenderer, defineComponent, h } = await import("vue");
+  const { dragSortState, useDragSort } = await import("../src/composables/use-drag-sort.js");
+
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origElement = globalThis.Element;
+  const origCSS = globalThis.CSS;
+  const origGetComputedStyle = globalThis.getComputedStyle;
+  const origRAF = globalThis.requestAnimationFrame;
+  const origCAF = globalThis.cancelAnimationFrame;
+  class MockElement {}
+  globalThis.Element = MockElement;
+  globalThis.CSS = { escape: (v) => String(v) };
+
+  const listeners = new Map();
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: (...cls) => cls.forEach((c) => set.add(c)),
+      remove: (...cls) => cls.forEach((c) => set.delete(c)),
+      contains: (c) => set.has(c),
+    };
+  };
+  const bodyChildren = [];
+  const body = {
+    classList: makeClassList(),
+    appendChild(el) {
+      el.isConnected = true;
+      bodyChildren.push(el);
+    },
+  };
+  const makeFloating = () => {
+    const el = {
+      isConnected: false,
+      classList: makeClassList(),
+      style: {},
+      dataset: {},
+      setAttribute() {},
+      removeAttribute() {},
+      querySelectorAll: () => [],
+      remove() {
+        el.isConnected = false;
+        const idx = bodyChildren.indexOf(el);
+        if (idx >= 0) bodyChildren.splice(idx, 1);
+      },
+    };
+    return el;
+  };
+  const makeCard = (index, top) => {
+    const el = Object.assign(new MockElement(), {
+      isConnected: true,
+      dataset: { sortZone: "rules", sortIndex: String(index) },
+      classList: makeClassList(),
+      style: {},
+      getBoundingClientRect: () => ({ left: 0, top, width: 200, height: 40, right: 200, bottom: top + 40 }),
+      cloneNode: () => makeFloating(),
+      contains: () => false,
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    return el;
+  };
+  const card0 = makeCard(0, 0);
+  const card1 = makeCard(1, 50);
+  const zoneEl = {
+    children: [card0, card1],
+    contains: (n) => n === card0 || n === card1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100 }),
+    querySelectorAll: () => [card0, card1],
+  };
+  card0.parentElement = zoneEl;
+  card1.parentElement = zoneEl;
+  const handle = Object.assign(new MockElement(), {
+    closest(sel) {
+      if (sel === "[data-sort-zone][data-sort-index]") return card0;
+      return null;
+    },
+  });
+
+  globalThis.window = {
+    innerHeight: 800,
+    innerWidth: 1200,
+    scrollX: 0,
+    scrollY: 0,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    getComputedStyle: () => ({ overflowY: "visible", overflowX: "visible", display: "block", boxShadow: "none", borderRadius: "0px" }),
+  };
+  globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+  globalThis.document = {
+    body,
+    documentElement: { scrollHeight: 800, clientHeight: 800 },
+    getElementById: () => null,
+    querySelectorAll: () => [card0, card1],
+    addEventListener: globalThis.window.addEventListener,
+    removeEventListener: globalThis.window.removeEventListener,
+  };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+
+  const renderer = createRenderer({
+    patchProp() {},
+    insert() {},
+    remove() {},
+    createElement: () => ({}),
+    createText: () => ({}),
+    createComment: () => ({}),
+    setText() {},
+    setElementText() {},
+    parentNode: () => null,
+    nextSibling: () => null,
+  });
+  const host = {};
+
+  try {
+    const Comp = defineComponent({
+      setup() {
+        useDragSort(() => {
+          throw new Error("Simulated commit failure");
+        });
+        return () => h("div");
+      },
+    });
+    renderer.render(h(Comp), host);
+
+    const dispatch = (type, ev) => {
+      for (const fn of [...(listeners.get(type) || [])]) fn(ev);
+    };
+
+    dispatch("pointerdown", {
+      button: 0,
+      pointerType: "mouse",
+      pointerId: 1,
+      clientX: 20,
+      clientY: 20,
+      target: handle,
+      preventDefault() {},
+    });
+    // Move past activation threshold & past card1 midpoint
+    dispatch("pointermove", {
+      pointerType: "mouse",
+      pointerId: 1,
+      clientX: 20,
+      clientY: 80,
+      preventDefault() {},
+    });
+    assert.equal(bodyChildren.length, 1, "floating element mounted during drag");
+    assert.equal(card0.classList.contains("is-drag-source"), true);
+
+    assert.throws(
+      () =>
+        dispatch("pointerup", {
+          pointerType: "mouse",
+          pointerId: 1,
+          clientX: 20,
+          clientY: 80,
+          preventDefault() {},
+        }),
+      /Simulated commit failure/,
+    );
+
+    assert.equal(bodyChildren.length, 0, "floating DOM must be removed when onCommit throws");
+    assert.equal(card0.classList.contains("is-drag-source"), false, "source card must not remain hidden");
+    assert.equal(dragSortState.isCommitting, false, "dragSortState.isCommitting must be reset");
+    assert.equal(body.classList.contains("is-drag-committing"), false, "body is-drag-committing must be cleared");
+  } finally {
+    renderer.render(null, host);
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    globalThis.Element = origElement;
+    globalThis.CSS = origCSS;
+    globalThis.getComputedStyle = origGetComputedStyle;
+    globalThis.requestAnimationFrame = origRAF;
+    globalThis.cancelAnimationFrame = origCAF;
+  }
+});
+
+test("preview source warnings use section 'subscriptions' and jumpToValidationSection handles it (#53-frontend)", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  store.state.project.clients.singbox = createPreset("singbox", "simple");
+  store.state.project.clients.singbox.nodes = [
+    {
+      tag: "Manual-SB",
+      type: "shadowsocks",
+      server: "198.51.100.1",
+      server_port: 443,
+      method: "aes-128-gcm",
+      password: "pw",
+      _subIds: [SUBSCRIPTION_MANUAL_ID],
+    },
+  ];
+  store.markClientHydrated("singbox");
+  store.switchClient("singbox");
+  store.state.project.subscriptions = [
+    { id: "sub1", name: "Broken", url: "https://broken.example/sub" },
+  ];
+
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).endsWith("/api/health")) {
+      return Response.json({ ok: true, version: 2 });
+    }
+    if (String(url).endsWith("/api/source")) {
+      return Response.json({
+        entries: [{ id: "sub1", error: "Upstream unavailable" }],
+      });
+    }
+    throw Error("Unexpected fetch: " + url);
+  });
+
+  const fullRes = await store.previewRemote();
+  assert.ok(fullRes.warningDetails.some((d) => d.section === "subscriptions"));
+  assert.equal(fullRes.warningDetails.some((d) => d.section === "convert"), false);
+
+  const previewRes = await store.generatePreview("full", false);
+  assert.ok(previewRes.warningDetails.some((d) => d.section === "subscriptions"));
+  assert.equal(previewRes.warningDetails.some((d) => d.section === "convert"), false);
+
+  store.navigate("config", "rules");
+  assert.equal(store.state.appView, "config");
+  store.jumpToValidationSection("subscriptions");
+  assert.equal(store.state.appView, "convert");
+});
+
+test("publication backendInfo and verification caches normalize base keys via resolveApiBase (#58) and optimize storage reads", async (t) => {
+  const savedA = new Map();
+  const savedB = new Map();
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const makeStorage = (map) => ({
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, value) => map.set(key, String(value)),
+    removeItem: (key) => map.delete(key),
+  });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: makeStorage(savedA) });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete globalThis.localStorage;
+  });
+
+  let healthCalls = 0;
+  const seenBrowserHeaders = [];
+  const seenVerifications = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : undefined;
+    if (init?.headers?.["X-SubGraft-Browser"]) {
+      seenBrowserHeaders.push(init.headers["X-SubGraft-Browser"]);
+    }
+    if (String(url).endsWith("/api/health")) {
+      healthCalls++;
+      return Response.json({ ok: true, version: 2 });
+    }
+    if (String(url).endsWith("/api/verify")) {
+      seenVerifications.push(body?.verification);
+      return Response.json({
+        ok: true,
+        verification: { token: "v-token-1", expires: Date.now() + 60_000 },
+      });
+    }
+    throw Error("Unexpected fetch: " + url);
+  });
+
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+
+  // "" and undefined normalize to the same cache key via resolveApiBase
+  await store.backendInfo("");
+  await store.backendInfo(undefined);
+  assert.equal(healthCalls, 1);
+
+  await store.backendApi("/api/verify", { challenge: "c1" }, undefined, undefined);
+  assert.equal(store.hasVerification(""), true);
+  assert.equal(store.hasVerification(undefined), true);
+  await store.backendApi("/api/verify", {}, undefined, "");
+  assert.equal(seenVerifications.at(-1), "v-token-1");
+
+  // Browser token is cached within the same storage, and refreshes cleanly when localStorage is swapped
+  const tokenA = seenBrowserHeaders[0];
+  assert.equal(seenBrowserHeaders[1], tokenA);
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: makeStorage(savedB) });
+  await store.backendApi("/api/verify", {}, undefined, "");
+  assert.notEqual(seenBrowserHeaders.at(-1), tokenA);
+
+  // reloadPublicationRecords detects external storage updates even with raw-string fast path
+  const extRecord = { [JSON.stringify(["clash", ""])]: { url: "https://subgraft.example/s/" + "e".repeat(32), managementToken: "t".repeat(32) } };
+  savedB.set("subgraft-publications-v2", JSON.stringify(extRecord));
+  store.reloadPublicationRecords();
+  assert.equal(store.pullUrl.value, "https://subgraft.example/s/" + "e".repeat(32));
+});
+
+test("importParsedBackup resets repoId and repository/rule-picker state when client or backend changes (#59)", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).includes("/api/rules")) {
+      return Response.json({
+        folder: "geo/geosite",
+        folders: [{ name: "sub", path: "geo/geosite/sub" }],
+        files: [{ name: "cn.mrs", path: "geo/geosite/cn.mrs", url: "https://example.test/cn.mrs", ext: "mrs" }],
+      });
+    }
+    throw Error("Unexpected fetch: " + url);
+  });
+
+  assert.equal(store.state.project.client, "clash");
+  assert.equal(store.state.repoId, "meta");
+  await store.loadRepo();
+  assert.equal(store.state.repoLoaded, "meta");
+  assert.equal(store.state.repoFiles.length, 1);
+  store.state.selectedFiles.add("https://example.test/cn.mrs");
+
+  const singboxBackup = newProject();
+  singboxBackup.client = "singbox";
+  store.importParsedBackup(singboxBackup);
+
+  assert.equal(store.state.project.client, "singbox");
+  assert.equal(store.state.repoId, "sing");
+  assert.equal(store.state.repoLoaded, "");
+  assert.equal(store.state.repoFiles.length, 0);
+  assert.equal(store.state.selectedFiles.size, 0);
+});
+
+test("mergeSubscriptionNodes deduplicates colliding names accurately while preserving order and immutability (Opt 1)", async () => {
+  const { mergeSubscriptionNodes } = await import("../src/stores/subgraft/subscriptions.js");
+  const shared = { name: "HK-1", type: "vless", server: "1.1.1.1", port: 443, opts: { nested: "a" } };
+  const sameNameDifferentServer = { name: "HK-1", type: "vless", server: "2.2.2.2", port: 443, opts: { nested: "b" } };
+  const unique = { name: "JP-1", type: "ss", server: "3.3.3.3", port: 8388 };
+
+  const subs = [
+    { id: "sub1", liveNodesByClient: { clash: [shared, unique] } },
+    { id: "sub2", liveNodesByClient: { clash: [{ ...shared, opts: { nested: "a" } }, sameNameDifferentServer] } },
+  ];
+  const merged = mergeSubscriptionNodes(subs, "clash", []);
+  assert.equal(merged.length, 3);
+  assert.deepEqual(merged.map((n) => n.server), ["1.1.1.1", "3.3.3.3", "2.2.2.2"]);
+  assert.deepEqual(merged[0]._subIds, ["sub1", "sub2"]);
+  assert.deepEqual(merged[1]._subIds, ["sub1"]);
+  assert.deepEqual(merged[2]._subIds, ["sub2"]);
+
+  // Mutating merged output must not mutate source cache objects
+  merged[0].opts.nested = "mutated";
+  assert.equal(shared.opts.nested, "a");
+});
+
+test("refreshSources falls back to active-client single-source /api/source on transport/CORS TypeError and reports actionable CORS/Workers hint if fallback also fails", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  store.state.project.backend = "https://custom-worker.example";
+  store.state.project.client = "clash";
+  store.state.project.subscriptions = [
+    { id: "sub-kapy", name: "KapyBara", url: "https://nodes.example/kapybara" },
+  ];
+
+  // Case 1: allClients:true fails with fetch TypeError (e.g. Workers Error 1102 without CORS headers),
+  // fallback single-client call succeeds and hydrates active client.
+  const seenPayloads = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const target = String(url);
+    if (target.endsWith("/api/health")) {
+      return Response.json({ ok: true, version: 2, storage: ["default"], turnstileSiteKey: "" });
+    }
+    if (target.endsWith("/api/source")) {
+      const body = JSON.parse(init.body || "{}");
+      seenPayloads.push(body);
+      if (body.allClients === true) {
+        throw new TypeError("Failed to fetch");
+      }
+      return Response.json({
+        entries: [{
+          id: "sub-kapy",
+          updatedAt: "2026-12-06T00:00:00.000Z",
+          info: null,
+          nodes: [{ name: "HK-Kapy", type: "trojan", server: "hk.example.com", port: 443, password: "pw" }],
+          warnings: [],
+        }],
+      });
+    }
+    throw Error("Unexpected URL: " + target);
+  });
+
+  await store.refreshSources();
+  assert.equal(seenPayloads.length, 2);
+  assert.equal(seenPayloads[0].allClients, true);
+  assert.equal(seenPayloads[1].allClients, undefined);
+  assert.equal(seenPayloads[1].client, "clash");
+  assert.deepEqual(seenPayloads[1].sources.map((s) => s.id), ["sub-kapy"]);
+  assert.deepEqual(store.state.project.clients.clash.nodes.map((n) => n.name), ["HK-Kapy"]);
+
+  // Case 2: Both allClients and fallback fail with TypeError (e.g. missing SUBGRAFT_ALLOWED_ORIGINS) ->
+  // stops immediately and surfaces actionable Chinese diagnostic message.
+  let failCalls = 0;
+  store.state.project.subscriptions.push({ id: "sub-2", name: "Second", url: "https://nodes.example/second" });
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const target = String(url);
+    if (target.endsWith("/api/health")) {
+      return Response.json({ ok: true, version: 2, storage: ["default"], turnstileSiteKey: "" });
+    }
+    if (target.endsWith("/api/source")) {
+      failCalls++;
+      throw new TypeError("Failed to fetch");
+    }
+    throw Error("Unexpected URL: " + target);
+  });
+
+  await assert.rejects(
+    () => store.refreshSources(),
+    /SUBGRAFT_ALLOWED_ORIGINS.*10ms CPU/,
+  );
+  assert.equal(failCalls, 2, "must abort after first failed fallback source without looping remaining sources");
+
+  // Case 3: Structured HTTP error (e.g. 429) must NOT trigger fallback retry
+  let http429Calls = 0;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const target = String(url);
+    if (target.endsWith("/api/health")) {
+      return Response.json({ ok: true, version: 2, storage: ["default"], turnstileSiteKey: "" });
+    }
+    if (target.endsWith("/api/source")) {
+      http429Calls++;
+      return Response.json({ error: "今日刷新次数已达上限" }, { status: 429 });
+    }
+    throw Error("Unexpected URL: " + target);
+  });
+
+  await assert.rejects(() => store.refreshSources(), /今日刷新次数已达上限/);
+  assert.equal(http429Calls, 1);
 });

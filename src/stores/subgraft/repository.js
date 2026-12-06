@@ -68,8 +68,13 @@ export function createRepositoryController({
     const id = state.repoId;
     const folder = state.repoFolder;
     const base = state.project.backend;
+    const useDefault = !folder && state.repoLoaded !== id;
     const normalizedFolder = folder === "__root__" ? "" : folder;
-    const cacheKey = JSON.stringify([base || "", id, normalizedFolder]);
+    const cacheKey = JSON.stringify([
+      base || "",
+      id,
+      useDefault ? "__default__" : normalizedFolder,
+    ]);
     const cached = !force ? repoCache.get(cacheKey) : undefined;
     if (cached && Date.now() < cached.expiresAt) {
       state.repoBusy = false;
@@ -85,9 +90,9 @@ export function createRepositoryController({
         const url =
           "/api/rules?repo=" +
           encodeURIComponent(id) +
-          (folder
-            ? "&folder=" + encodeURIComponent(normalizedFolder)
-            : "");
+          (useDefault
+            ? ""
+            : "&folder=" + encodeURIComponent(normalizedFolder));
         const request = backendApi
           ? backendApi(url, undefined, undefined, base)
           : api(url, undefined, { base, locale: currentLocale() });
@@ -95,7 +100,7 @@ export function createRepositoryController({
           .then((data) => {
             const entry = { data, expiresAt: Date.now() + REPO_CACHE_TTL_MS };
             repoCache.set(cacheKey, entry);
-            if (!folder && typeof data?.folder === "string") {
+            if (useDefault && typeof data?.folder === "string") {
               repoCache.set(JSON.stringify([base || "", id, data.folder]), entry);
             }
             return data;

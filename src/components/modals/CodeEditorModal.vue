@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import { DEFAULT_EDITOR_THEME, editorThemes } from "@/shared/editor-themes.js";
@@ -20,6 +20,7 @@ const props = defineProps({
   saveAndExitLabel: { type: String, default: "" },
   titleId: { type: String, default: "editor-unsaved-title" },
   beforeClose: { type: Function, default: null },
+  overlayOpen: { type: Boolean, default: false },
 });
 
 const emit = defineEmits(["save", "discard"]);
@@ -27,6 +28,10 @@ const emit = defineEmits(["save", "discard"]);
 const store = useSubGraft();
 const { t, locale } = useI18n();
 const confirmExit = ref(false);
+const headerActionsRef = ref(null);
+const contentRef = ref(null);
+const confirmDialogRef = ref(null);
+let previousFocusEl = null;
 
 const themeList = computed(() => editorThemes(locale.value));
 const resolvedSaveTitle = computed(() => props.saveTitle || t("保存 (Ctrl+S)", "Save (Ctrl+S)"));
@@ -79,6 +84,66 @@ function dismissConfirm() {
   confirmExit.value = false;
 }
 
+watch(
+  () => [confirmExit.value, props.overlayOpen],
+  ([exitOpen, childOverlay]) => {
+    if (headerActionsRef.value) headerActionsRef.value.inert = exitOpen || childOverlay;
+    if (contentRef.value) contentRef.value.inert = exitOpen;
+  },
+  { flush: "sync" },
+);
+
+watch(confirmExit, async (open) => {
+  if (open) {
+    previousFocusEl =
+      typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    await nextTick();
+    if (!confirmExit.value) return;
+    const target =
+      confirmDialogRef.value?.querySelector("button:not([disabled])") ||
+      confirmDialogRef.value;
+    target?.focus?.({ preventScroll: true });
+  } else {
+    const restore = previousFocusEl;
+    previousFocusEl = null;
+    await nextTick();
+    if (confirmExit.value) return;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const focusLost =
+      !active || active === document.body || active.tagName === "DIALOG";
+    if (focusLost && restore && restore.isConnected && !restore.closest("[inert]")) {
+      restore.focus?.({ preventScroll: true });
+    }
+  }
+});
+
+function onConfirmKeydown(event) {
+  if (event.key !== "Tab" || !confirmDialogRef.value) return;
+  const focusables = Array.from(
+    confirmDialogRef.value.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+  if (!focusables.length) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey) {
+    if (active === first || !confirmDialogRef.value.contains(active)) {
+      event.preventDefault();
+      last.focus({ preventScroll: true });
+    }
+  } else if (active === last || !confirmDialogRef.value.contains(active)) {
+    event.preventDefault();
+    first.focus({ preventScroll: true });
+  }
+}
+
 function onWindowKeydown(event) {
   if (
     !props.editing ||
@@ -86,6 +151,7 @@ function onWindowKeydown(event) {
     event.defaultPrevented ||
     event.isComposing ||
     confirmExit.value ||
+    props.overlayOpen ||
     !(event.ctrlKey || event.metaKey) ||
     event.altKey ||
     event.key.toLowerCase() !== "s"
@@ -111,6 +177,7 @@ defineExpose({ dismissConfirm });
 <template>
   <UiModal open editor :title="title" @close="requestClose">
     <template #header-actions>
+      <div ref="headerActionsRef" :inert="confirmExit || overlayOpen" class="flex items-center gap-1">
       <slot name="header-before" />
 
       <UiDropdown align="right" :min-width="210">
@@ -180,16 +247,22 @@ defineExpose({ dismissConfirm });
         />
       </UiButton>
       <slot v-else name="header-readonly-action" />
+      </div>
     </template>
 
-    <slot />
+    <div ref="contentRef" :inert="confirmExit" class="flex min-h-0 flex-1 flex-col gap-1.5">
+      <slot />
+    </div>
 
     <div
       v-if="confirmExit"
+      ref="confirmDialogRef"
       role="alertdialog"
       aria-modal="true"
+      tabindex="-1"
       :aria-labelledby="titleId"
-      class="absolute inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+      class="absolute inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px] focus:outline-none"
+      @keydown="onConfirmKeydown"
     >
       <div class="w-full max-w-sm rounded-2xl border border-line bg-modal p-5 shadow-modal">
         <h3 :id="titleId" class="text-md font-semibold text-ink-strong">

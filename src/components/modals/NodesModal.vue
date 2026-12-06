@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { subscriptionNodes, useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import {
@@ -69,6 +69,9 @@ const viewClient = ref(
     : store.state.project.client,
 );
 const pendingSwitchClient = ref("");
+const contentRef = ref(null);
+const switchDialogRef = ref(null);
+let switchPreviousFocusEl = null;
 let focusTimer = null;
 let hydrateSeq = 0;
 
@@ -417,11 +420,80 @@ function handleBeforeClose() {
   return true;
 }
 
+watch(
+  () => Boolean(pendingSwitchClient.value),
+  (open) => {
+    if (contentRef.value) contentRef.value.inert = open;
+  },
+  { flush: "sync" },
+);
+
+watch(
+  () => Boolean(pendingSwitchClient.value),
+  async (open) => {
+    if (open) {
+      switchPreviousFocusEl =
+        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      await nextTick();
+      if (!pendingSwitchClient.value) return;
+      const target =
+        switchDialogRef.value?.querySelector("button:not([disabled])") ||
+        switchDialogRef.value;
+      target?.focus?.({ preventScroll: true });
+    } else {
+      const restore = switchPreviousFocusEl;
+      switchPreviousFocusEl = null;
+      await nextTick();
+      if (pendingSwitchClient.value) return;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const focusLost =
+        !active || active === document.body || active.tagName === "DIALOG";
+      if (focusLost && restore && restore.isConnected && !restore.closest("[inert]")) {
+        restore.focus?.({ preventScroll: true });
+      }
+    }
+  },
+);
+
+function onSwitchConfirmKeydown(event) {
+  if (event.key !== "Tab" || !switchDialogRef.value) return;
+  const focusables = Array.from(
+    switchDialogRef.value.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+  if (!focusables.length) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey) {
+    if (active === first || !switchDialogRef.value.contains(active)) {
+      event.preventDefault();
+      last.focus({ preventScroll: true });
+    }
+  } else if (active === last || !switchDialogRef.value.contains(active)) {
+    event.preventDefault();
+    first.focus({ preventScroll: true });
+  }
+}
+
 function onWindowKeydown(event) {
-  if (event.key !== "Escape" || !pendingSwitchClient.value) return;
-  event.preventDefault();
-  event.stopPropagation();
-  if (!busy.value) pendingSwitchClient.value = "";
+  if (!pendingSwitchClient.value) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!busy.value) pendingSwitchClient.value = "";
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    event.stopPropagation();
+  }
 }
 
 onMounted(() => {
@@ -455,6 +527,7 @@ onBeforeUnmount(() => {
     "
     :save-and-exit-label="mode === 'import' ? t('解析并退出', 'Import & Close') : t('保存并退出', 'Save & Close')"
     :before-close="handleBeforeClose"
+    :overlay-open="Boolean(pendingSwitchClient)"
     @save="save"
     @discard="store.closeModal()"
   >
@@ -506,6 +579,7 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
+    <div ref="contentRef" :inert="Boolean(pendingSwitchClient)" class="flex min-h-0 flex-1 flex-col gap-1.5">
     <!-- Import mode: source format picker + sync summary -->
     <template v-if="mode === 'import'">
       <div class="flex flex-none flex-wrap items-center gap-2.5">
@@ -688,14 +762,18 @@ onBeforeUnmount(() => {
       :placeholder="editorPlaceholder"
       @save="save({ closeAfter: false })"
     />
+    </div>
 
     <!-- Unsaved changes prompt when switching clients inside view mode -->
     <div
       v-if="pendingSwitchClient"
+      ref="switchDialogRef"
       role="alertdialog"
       aria-modal="true"
+      tabindex="-1"
       aria-labelledby="nodes-switch-client-title"
-      class="absolute inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+      class="absolute inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px] focus:outline-none"
+      @keydown="onSwitchConfirmKeydown"
     >
       <div class="w-full max-w-sm rounded-2xl border border-line bg-modal p-5 shadow-modal">
         <h3 id="nodes-switch-client-title" class="text-md font-semibold text-ink-strong">

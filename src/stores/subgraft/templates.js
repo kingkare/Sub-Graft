@@ -24,6 +24,7 @@ export function createTemplateController({
   closeModal,
   unhydratedClients,
   replaceBaseline,
+  rememberHydratedPreset,
   scheduleCompile,
 }) {
   const currentLocale = () => locale?.value ?? resolveLocale(state?.project?.preferences?.locale);
@@ -52,7 +53,6 @@ export function createTemplateController({
     state.pendingMitmHost = false;
     state.pendingMitmHostIndex = null;
     state.compileResult = null;
-    state.committedPreview = undefined;
     state.previewDraft = "";
     state.previewVerified = "";
     state.previewEdited = false;
@@ -63,18 +63,19 @@ export function createTemplateController({
   }
 
   async function installTemplate(id) {
-    const client = state.project.client;
+    const project = state.project;
+    const client = project.client;
     const seq = (installSeqByClient.get(client) || 0) + 1;
     installSeqByClient.set(client, seq);
     markClientHydrated(client);
-    const custom = state.project.customTemplates.some(
+    const custom = project.customTemplates.some(
       (tpl) => tpl.id === id && tpl.client === client,
     );
     if (custom) {
-      return applyTemplate(state.project, id);
+      return applyTemplate(project, id);
     }
     const config = await fetchBuiltinPreset(client, id, { cache: presetCache });
-    if (installSeqByClient.get(client) !== seq) {
+    if (installSeqByClient.get(client) !== seq || state.project !== project) {
       return null;
     }
     const latest = state.project.clients[client];
@@ -100,10 +101,12 @@ export function createTemplateController({
   async function hydrateInitialPreset(client = state.project.client) {
     if (!Object.hasOwn(CLIENTS, client) || !unhydratedClients.has(client)) return false;
     if (pendingHydrations.has(client)) return pendingHydrations.get(client);
+    const project = state.project;
     const task = (async () => {
       try {
         const config = await fetchBuiltinPreset(client, "simple", { cache: presetCache });
-        if (!unhydratedClients.has(client)) return false;
+        if (!unhydratedClients.has(client) || state.project !== project) return false;
+        rememberHydratedPreset?.(client, config);
         const previous = state.project.clients[client];
         config.nodes = previous?.nodes || [];
         config.nodeWarnings = previous?.nodeWarnings || [];
@@ -137,23 +140,26 @@ export function createTemplateController({
   }
 
   async function chooseTemplate(id) {
-    const client = state.project.client;
+    const project = state.project;
+    const client = project.client;
     const installed = await installTemplate(id);
-    if (!installed) return;
+    if (!installed || state.project !== project) return;
     clearPreviewState(client);
-    save({ immediatePersist: true });
-    if (state.appView === "config" && installed?.templateName) {
+    const stillActive = state.project.client === client;
+    save({ immediatePersist: true, editedClient: client });
+    if (stillActive && state.appView === "config" && installed?.templateName) {
       const displayName = templateDisplayName(installed.templateId, installed.templateName, currentLocale());
       toast(tr("已切换模板「" + displayName + "」。", `Switched to template "${displayName}".`));
     }
   }
 
   async function resetTemplate(id) {
-    const client = state.project.client;
+    const project = state.project;
+    const client = project.client;
     const installed = await installTemplate(id);
-    if (!installed) return;
+    if (!installed || state.project !== project) return;
     clearPreviewState(client);
-    save({ immediatePersist: true });
+    save({ immediatePersist: true, editedClient: client });
   }
 
   function saveCustomTemplate(name) {
@@ -183,16 +189,21 @@ export function createTemplateController({
   }
 
   async function createFromTemplate(id) {
-    const client = state.project.client;
+    const project = state.project;
+    const client = project.client;
+    const startedModalKind = state.modal.open ? state.modal.kind : "";
     const installed = await installTemplate(id);
-    if (!installed) return;
+    if (!installed || state.project !== project) return;
     const displayName = templateDisplayName(installed.templateId, installed.templateName, currentLocale());
     installed.templateName = displayName + tr(" · 副本", " · Copy");
     installed.templateId = "custom";
     clearPreviewState(client);
-    save({ immediatePersist: true });
-    closeModal();
-    if (state.project.client === client) {
+    const stillActive = state.project.client === client;
+    save({ immediatePersist: true, editedClient: client });
+    if (stillActive) {
+      if (!startedModalKind || state.modal.kind === startedModalKind) {
+        closeModal();
+      }
       navigate("config", "general");
     }
   }

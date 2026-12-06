@@ -1,6 +1,13 @@
 import { markRaw, toRaw } from "vue";
 import { normalizeLocale, saveSavedLocale, setLocale as setGlobalLocale } from "../../shared/i18n.js";
-import { SUBSCRIPTION_MANUAL_ID, clone, nodeSubscriptionIds, stripSecrets } from "../../shared/model.js";
+import {
+  SUBSCRIPTION_MANUAL_ID,
+  clone,
+  nodeSubscriptionIds,
+  stripSecrets,
+  supportsOptionalSubscriptionNodes,
+  supportsRemoteSubscriptions,
+} from "../../shared/model.js";
 import { createEditHistory } from "../../utils/history.js";
 import { availableNavItems } from "../../utils/nav.js";
 import { STORAGE_KEY, defaultPreferences, saveNavState, saveUnhydratedClients } from "./state.js";
@@ -44,6 +51,7 @@ export function createPersistenceController({
 }) {
   const history = createEditHistory(50);
   const subNodeCache = new Map();
+  const hydratedPresets = new Map();
   let persistTimer = null;
   let persistDirty = false;
   let historyTimer = null;
@@ -54,33 +62,38 @@ export function createPersistenceController({
     state.canRedo = history.canRedo();
   };
 
+  function rememberHydratedPreset(client, config) {
+    if (!client || !config || typeof config !== "object") return;
+    hydratedPresets.set(client, clone(toRaw(config)));
+  }
+
   function rememberSubCache(rawSub) {
-    const key = subCacheKey(rawSub);
-    if (!key) return false;
-    const liveNodesByClient = cloneRawNodeMap(rawSub.liveNodesByClient);
-    const nodesByClient = cloneRawNodeMap(rawSub.nodesByClient);
-    const rawInfo = toRaw(rawSub.info);
+    const raw = toRaw(rawSub);
+    const key = subCacheKey(raw);
+    if (!key) return [];
+    const liveNodesByClient = cloneRawNodeMap(raw.liveNodesByClient);
+    const liveKeys = liveNodesByClient ? Object.keys(liveNodesByClient) : [];
+    const rawInfo = toRaw(raw.info);
     const info = rawInfo && typeof rawInfo === "object" && !Array.isArray(rawInfo)
       ? { ...rawInfo }
       : undefined;
-    const updatedAt = rawSub.updatedAt || undefined;
-    const rawCounts = toRaw(rawSub.nodeCounts);
+    const updatedAt = raw.updatedAt || undefined;
+    const rawCounts = toRaw(raw.nodeCounts);
     const nodeCounts = rawCounts && typeof rawCounts === "object" && !Array.isArray(rawCounts)
       ? { ...rawCounts }
       : undefined;
-    const hasNodes = Boolean(liveNodesByClient || nodesByClient);
-    if (!hasNodes && !info && !updatedAt && !nodeCounts) return false;
+    if (!liveKeys.length && !info && !updatedAt && !nodeCounts) return [];
     const prev = subNodeCache.get(key);
     const prevTs = Date.parse(prev?.updatedAt);
     const nextTs = Date.parse(updatedAt);
     const prevNewer = Number.isFinite(prevTs) && (!Number.isFinite(nextTs) || prevTs > nextTs);
+    const mergedLive = (prev?.liveNodesByClient || liveNodesByClient)
+      ? (prevNewer
+          ? { ...liveNodesByClient, ...prev?.liveNodesByClient }
+          : { ...prev?.liveNodesByClient, ...liveNodesByClient })
+      : undefined;
     const merged = {
-      liveNodesByClient: prevNewer
-        ? (prev?.liveNodesByClient || liveNodesByClient)
-        : (liveNodesByClient || prev?.liveNodesByClient),
-      nodesByClient: prevNewer
-        ? (prev?.nodesByClient || nodesByClient)
-        : (nodesByClient || prev?.nodesByClient),
+      liveNodesByClient: mergedLive,
       info: prevNewer ? (prev?.info ?? info) : (info ?? prev?.info),
       updatedAt: prevNewer ? prev?.updatedAt : (updatedAt || prev?.updatedAt),
       nodeCounts: (prev?.nodeCounts || nodeCounts)
@@ -93,7 +106,7 @@ export function createPersistenceController({
       const oldest = subNodeCache.keys().next().value;
       subNodeCache.delete(oldest);
     }
-    return hasNodes;
+    return liveKeys;
   }
 
   function applyTheme() {
@@ -131,12 +144,30 @@ export function createPersistenceController({
   function snapshotNow() {
     const rawProject = toRaw(state.project);
     const rawSubs = (toRaw(rawProject.subscriptions) || []).map((s) => toRaw(s));
-    const strippedSubIds = new Set();
+    const liveClientsBySub = {};
+    const strippedByClient = new Map();
+    const markStripped = (clientId, subId) => {
+      let set = strippedByClient.get(clientId);
+      if (!set) {
+        set = new Set();
+        strippedByClient.set(clientId, set);
+      }
+      set.add(subId);
+    };
     const subscriptions = rawSubs.map((sub) => {
       if (!sub?.url) return sub;
-      const { liveNodesByClient, nodesByClient, ...meta } = sub;
-      if (rememberSubCache(sub)) {
-        strippedSubIds.add(sub.id);
+      const { liveNodesByClient, ...meta } = sub;
+      const liveKeys = rememberSubCache(sub);
+      if (liveKeys.length) {
+        liveKeys.sort();
+        liveClientsBySub[sub.id] = liveKeys;
+        for (const clientId of liveKeys) markStripped(clientId, sub.id);
+      }
+      const rawEdited = toRaw(sub.nodesByClient);
+      if (rawEdited && typeof rawEdited === "object") {
+        for (const [clientId, arr] of Object.entries(rawEdited)) {
+          if (Array.isArray(toRaw(arr))) markStripped(clientId, sub.id);
+        }
       }
       return meta;
     });
@@ -148,8 +179,9 @@ export function createPersistenceController({
         clients[clientId] = c;
         continue;
       }
+      const strippedSubIds = strippedByClient.get(clientId);
       const rawNodes = toRaw(c.nodes) || [];
-      const keptNodes = strippedSubIds.size
+      const keptNodes = strippedSubIds?.size
         ? rawNodes.filter((rawNode) => {
             const ids = nodeSubscriptionIds(toRaw(rawNode));
             return (
@@ -163,8 +195,11 @@ export function createPersistenceController({
     }
     const { updatedAt, ...restProject } = rawProject;
     const project = { ...restProject, subscriptions, clients };
+    const unhydratedList = unhydratedClients?.size ? [...unhydratedClients].sort() : undefined;
     return {
       project,
+      ...(Object.keys(liveClientsBySub).length ? { liveClientsBySub } : {}),
+      ...(unhydratedList ? { unhydratedClients: unhydratedList } : {}),
       pendingDnsServer: toRaw(state.pendingDnsServer),
       pendingMitmHost: state.pendingMitmHost,
       pendingMitmHostIndex: state.pendingMitmHostIndex,
@@ -173,7 +208,6 @@ export function createPersistenceController({
       manualNodesTextByClient: { ...(toRaw(state.manualNodesTextByClient) || {}) },
       manualNodesErrorsByClient: { ...(toRaw(state.manualNodesErrorsByClient) || {}) },
       manualNodesWarningsByClient: { ...(toRaw(state.manualNodesWarningsByClient) || {}) },
-      preview: toRaw(state.committedPreview),
     };
   }
 
@@ -186,12 +220,11 @@ export function createPersistenceController({
   }
 
   function replaceBaseline() {
-    clearTimeout(historyTimer);
-    historyTimer = null;
-    pendingHistoryGroup = undefined;
+    if (historyTimer) return false;
     history.replaceCurrent(snapshotNow());
     state.configRevision++;
     syncHistoryFlags();
+    return true;
   }
 
   function flushHistory() {
@@ -243,8 +276,8 @@ export function createPersistenceController({
     if (persistDirty) writeStorageNow();
   }
 
-  function markConfigCustom() {
-    const c = cfg.value;
+  function markConfigCustom(client = state.project.client) {
+    const c = state.project.clients?.[client] || cfg.value;
     if (c && !c.templateId) {
       c.templateId = "custom";
       c.templateName = "自定义配置";
@@ -262,17 +295,20 @@ export function createPersistenceController({
     immediatePersist = false,
     prefsOnly = false,
     switchingClient = false,
+    editedClient = state.project.client,
   } = {}) {
     if (prefsOnly) {
       savePrefs();
       return;
     }
-    if (!switchingClient) onClientEdited?.(state.project.client);
-    if (markCustom) markConfigCustom();
+    if (!switchingClient && editedClient) onClientEdited?.(editedClient);
+    if (markCustom) markConfigCustom(editedClient);
     state.configRevision++;
     checkpoint();
     schedulePersist(immediatePersist);
-    scheduleCompile();
+    if (editedClient === state.project.client) {
+      scheduleCompile();
+    }
   }
 
   /** Continuous text typing: coalesced history + debounced storage */
@@ -283,7 +319,9 @@ export function createPersistenceController({
     clearTimeout(historyTimer);
     historyTimer = setTimeout(() => {
       historyTimer = null;
-      history.record(snapshotNow(), pendingHistoryGroup);
+      const group = pendingHistoryGroup;
+      pendingHistoryGroup = undefined;
+      history.record(snapshotNow(), group);
       state.configRevision++;
       syncHistoryFlags();
     }, HISTORY_TYPING_DEBOUNCE_MS);
@@ -297,7 +335,11 @@ export function createPersistenceController({
       rememberSubCache(toRaw(sub));
     }
 
-    const { preview, ...projectState } = snapshot;
+    const {
+      liveClientsBySub,
+      unhydratedClients: snapshotUnhydrated,
+      ...projectState
+    } = snapshot;
     const changedClient = state.project.client !== snapshot.project.client;
     const livePrefs = toRaw(state.project.preferences);
     const liveBackend = state.project.backend;
@@ -321,30 +363,90 @@ export function createPersistenceController({
         "";
     }
 
+    const restoredUnhydrated = Array.isArray(snapshotUnhydrated) ? snapshotUnhydrated : [];
+    let unhydratedChanged = false;
+    for (const clientId of restoredUnhydrated) {
+      const preset = hydratedPresets.get(clientId);
+      const target = projectState.project.clients?.[clientId];
+      if (preset && target && typeof target === "object") {
+        const nextCfg = clone(preset);
+        nextCfg.nodes = target.nodes || [];
+        nextCfg.nodeWarnings = target.nodeWarnings || [];
+        if (supportsRemoteSubscriptions(clientId)) {
+          if (target.inlineNodes === true) nextCfg.inlineNodes = true;
+          else delete nextCfg.inlineNodes;
+          if (target.remoteProviders && Object.keys(target.remoteProviders).length) {
+            nextCfg.remoteProviders = clone(target.remoteProviders);
+          } else {
+            delete nextCfg.remoteProviders;
+          }
+        }
+        if (
+          supportsOptionalSubscriptionNodes(clientId) &&
+          typeof target.excludeSubscriptionNodes === "boolean"
+        ) {
+          nextCfg.excludeSubscriptionNodes = target.excludeSubscriptionNodes;
+        }
+        projectState.project.clients[clientId] = nextCfg;
+      } else if (!preset && unhydratedClients && !unhydratedClients.has(clientId)) {
+        unhydratedClients.add(clientId);
+        unhydratedChanged = true;
+      }
+    }
+    if (unhydratedChanged && unhydratedClients) {
+      saveUnhydratedClients(unhydratedClients);
+    }
+
     const restoredSubs = projectState.project.subscriptions || [];
     for (const sub of restoredSubs) {
+      if (sub.nodesByClient && typeof sub.nodesByClient === "object") {
+        for (const [clientId, arr] of Object.entries(sub.nodesByClient)) {
+          if (Array.isArray(arr)) sub.nodesByClient[clientId] = markRaw(arr);
+        }
+      }
       const cached = subNodeCache.get(subCacheKey(sub));
-      if (!cached) continue;
-      if (cached.liveNodesByClient && !sub.liveNodesByClient) {
-        sub.liveNodesByClient = { ...cached.liveNodesByClient };
+      if (cached) {
+        const snapshotLiveSet = new Set(liveClientsBySub?.[sub.id] || []);
+        if (cached.liveNodesByClient) {
+          const nextLive = sub.liveNodesByClient ? { ...sub.liveNodesByClient } : {};
+          let hasLive = Object.keys(nextLive).length > 0;
+          for (const [clientId, nodes] of Object.entries(cached.liveNodesByClient)) {
+            if (Object.hasOwn(nextLive, clientId)) continue;
+            const hasExplicitOverride =
+              sub.nodesByClient && Object.hasOwn(sub.nodesByClient, clientId);
+            if (snapshotLiveSet.has(clientId) || !hasExplicitOverride) {
+              nextLive[clientId] = nodes;
+              hasLive = true;
+            }
+          }
+          if (hasLive) sub.liveNodesByClient = nextLive;
+        }
+        const cachedTs = Date.parse(cached.updatedAt);
+        const subTs = Date.parse(sub.updatedAt);
+        const cachedSameOrNewer = Number.isFinite(cachedTs) && (!Number.isFinite(subTs) || cachedTs >= subTs);
+        const cachedNewer = Number.isFinite(cachedTs) && (!Number.isFinite(subTs) || cachedTs > subTs);
+        if (cached.info && (!sub.info || cachedSameOrNewer)) {
+          sub.info = { ...cached.info };
+        }
+        if (cached.updatedAt && (!sub.updatedAt || cachedNewer)) {
+          sub.updatedAt = cached.updatedAt;
+        }
+        if (cached.nodeCounts) {
+          sub.nodeCounts = cachedNewer
+            ? { ...sub.nodeCounts, ...cached.nodeCounts }
+            : { ...cached.nodeCounts, ...sub.nodeCounts };
+        }
       }
-      if (cached.nodesByClient && !sub.nodesByClient) {
-        sub.nodesByClient = { ...cached.nodesByClient };
-      }
-      const cachedTs = Date.parse(cached.updatedAt);
-      const subTs = Date.parse(sub.updatedAt);
-      const cachedSameOrNewer = Number.isFinite(cachedTs) && (!Number.isFinite(subTs) || cachedTs >= subTs);
-      const cachedNewer = Number.isFinite(cachedTs) && (!Number.isFinite(subTs) || cachedTs > subTs);
-      if (cached.info && (!sub.info || cachedSameOrNewer)) {
-        sub.info = { ...cached.info };
-      }
-      if (cached.updatedAt && (!sub.updatedAt || cachedNewer)) {
-        sub.updatedAt = cached.updatedAt;
-      }
-      if (cached.nodeCounts) {
-        sub.nodeCounts = cachedSameOrNewer
-          ? { ...sub.nodeCounts, ...cached.nodeCounts }
-          : { ...cached.nodeCounts, ...sub.nodeCounts };
+      const restoredClients = new Set([
+        ...Object.keys(sub.liveNodesByClient || {}),
+        ...Object.keys(sub.nodesByClient || {}),
+      ]);
+      if (restoredClients.size) {
+        sub.nodeCounts = { ...sub.nodeCounts };
+        for (const clientId of restoredClients) {
+          const nodes = subscriptionNodes(sub, clientId);
+          if (Array.isArray(nodes)) sub.nodeCounts[clientId] = nodes.length;
+        }
       }
     }
     for (const [clientId, clientCfg] of Object.entries(projectState.project.clients || {})) {
@@ -371,10 +473,9 @@ export function createPersistenceController({
     state.manualNodesTextByClient = { ...(projectState.manualNodesTextByClient || {}) };
     state.manualNodesErrorsByClient = { ...(projectState.manualNodesErrorsByClient || {}) };
     state.manualNodesWarningsByClient = { ...(projectState.manualNodesWarningsByClient || {}) };
-    state.committedPreview = preview;
-    state.previewDraft = preview?.text || "";
-    state.previewVerified = preview?.text || "";
-    state.previewEdited = Boolean(preview);
+    state.previewDraft = "";
+    state.previewVerified = "";
+    state.previewEdited = false;
     state.configRevision++;
     if (!availableNavItems(state.project).some(([id]) => id === state.page)) {
       state.page = "general";
@@ -393,8 +494,7 @@ export function createPersistenceController({
         }
       }
     }
-    if (preview) state.compileResult = markRaw(preview);
-    else scheduleCompile();
+    scheduleCompile();
     saveNavState(state);
     schedulePersist(true);
     syncHistoryFlags();
@@ -452,6 +552,7 @@ export function createPersistenceController({
     clearTimeout(persistTimer);
     clearTimeout(historyTimer);
     subNodeCache.clear();
+    hydratedPresets.clear();
   }
 
   return {
@@ -459,6 +560,8 @@ export function createPersistenceController({
     applyLocale,
     setLocale,
     toggleLocale,
+    rememberSubCache,
+    rememberHydratedPreset,
     checkpoint,
     replaceBaseline,
     endEditGroup,

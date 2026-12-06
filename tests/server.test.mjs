@@ -300,7 +300,7 @@ test("vercel.mjs defines static string literal header values for Vercel CI/CD va
   assert.match(source, /"key":\s*"Content-Security-Policy",[\s\S]*?"value":\s*"default-src /);
 });
 
-test('handler rejects protocol-relative or non-root req.url and tightens HTTPS same-host Origin', async () => {
+test('handler rejects protocol-relative req.url, userinfo Host headers, and untrusted X-Forwarded-Proto', async () => {
   const { createHandler } = await import('../src/server/handler.mjs');
   const { publicationOptions } = await import('../src/server/publications.mjs');
   const { openDatabase } = await import('../src/server/storage/database.mjs');
@@ -309,7 +309,12 @@ test('handler rejects protocol-relative or non-root req.url and tightens HTTPS s
     sqlitePath: ':memory:',
     openDatabase,
   });
-  const invoke = async ({ url, method = 'GET', headers = {}, encrypted = false }) => {
+  const trustedProxyHandler = createHandler({
+    ...publicationOptions({ SUBGRAFT_TRUST_PROXY: '1' }),
+    sqlitePath: ':memory:',
+    openDatabase,
+  });
+  const invoke = async (target, { url, method = 'GET', headers = {}, encrypted = false }) => {
     let status = 0;
     const outHeaders = {};
     let bodyText = '';
@@ -323,7 +328,7 @@ test('handler rejects protocol-relative or non-root req.url and tightens HTTPS s
         if (chunk !== undefined) bodyText += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
       },
     };
-    await handler({
+    await target({
       url,
       method,
       headers: { host: 'subgraft.example', ...headers },
@@ -334,18 +339,49 @@ test('handler rejects protocol-relative or non-root req.url and tightens HTTPS s
   };
   try {
     for (const badUrl of ['//evil.example/api/health', 'http://evil.example/api/health', '/\\evil.example/api/health']) {
-      const res = await invoke({ url: badUrl });
+      const res = await invoke(handler, { url: badUrl });
       assert.equal(res.status, 400, badUrl);
       assert.match(res.json().error, /请求地址无效/);
     }
 
-    const httpsHttpOrigin = await invoke({
+    for (const badHost of ['user:pass@subgraft.example', 'user@subgraft.example', '@subgraft.example', 'subgraft.example evil']) {
+      const res = await invoke(handler, { url: '/api/health', headers: { host: badHost } });
+      assert.equal(res.status, 400, badHost);
+      assert.match(res.json().error, /请求地址无效/);
+    }
+
+    // Without SUBGRAFT_TRUST_PROXY=1, X-Forwarded-Proto must be ignored
+    const spoofed = await invoke(handler, {
+      url: '/api/health',
+      headers: { 'x-forwarded-proto': 'https', origin: 'http://subgraft.example' },
+    });
+    assert.equal(spoofed.status, 200);
+    assert.equal(spoofed.json().publicUrl, 'http://subgraft.example');
+
+    // Direct TLS (socket.encrypted=true) still enforces HTTPS same-host Origin
+    const tlsHttpOrigin = await invoke(handler, {
+      url: '/api/health',
+      encrypted: true,
+      headers: { origin: 'http://subgraft.example' },
+    });
+    assert.equal(tlsHttpOrigin.status, 403);
+
+    const tlsSameOrigin = await invoke(handler, {
+      url: '/api/health',
+      encrypted: true,
+      headers: { origin: 'https://subgraft.example' },
+    });
+    assert.equal(tlsSameOrigin.status, 200);
+    assert.equal(tlsSameOrigin.json().publicUrl, 'https://subgraft.example');
+
+    // With SUBGRAFT_TRUST_PROXY=1, X-Forwarded-Proto=https is honored and tightens HTTPS same-host Origin
+    const httpsHttpOrigin = await invoke(trustedProxyHandler, {
       url: '/api/health',
       headers: { 'x-forwarded-proto': 'https', origin: 'http://subgraft.example' },
     });
     assert.equal(httpsHttpOrigin.status, 403);
 
-    const httpsSameOrigin = await invoke({
+    const httpsSameOrigin = await invoke(trustedProxyHandler, {
       url: '/api/health',
       headers: { 'x-forwarded-proto': 'https', origin: 'https://subgraft.example' },
     });
@@ -353,6 +389,7 @@ test('handler rejects protocol-relative or non-root req.url and tightens HTTPS s
     assert.equal(httpsSameOrigin.json().publicUrl, 'https://subgraft.example');
   } finally {
     await handler.close();
+    await trustedProxyHandler.close();
   }
 });
 
@@ -570,4 +607,138 @@ test('/api/parse-nodes compact mode omits top-level duplicates and parseUpstream
   } finally {
     await close(app);
   }
+});
+
+test('Vercel api/subgraft.mjs returns 400 JSON instead of throwing 500 on malformed or protocol-relative URLs', async () => {
+  const { default: subgraft } = await import('../api/subgraft.mjs');
+  const invoke = async (rawUrl) => {
+    let status = 0;
+    let bodyText = '';
+    const res = {
+      setHeader() {},
+      writeHead(code) { status = code; },
+      end(chunk) {
+        if (chunk !== undefined) bodyText += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      },
+    };
+    await subgraft({
+      url: rawUrl,
+      method: 'GET',
+      headers: { host: 'subgraft.example' },
+      socket: { encrypted: true, remoteAddress: '127.0.0.1' },
+      async *[Symbol.asyncIterator]() {},
+    }, res);
+    return { status, json: () => JSON.parse(bodyText) };
+  };
+
+  for (const badUrl of ['http://[', '//evil.example/api/subgraft?__subgraft_path=health', '/\\evil/api/health']) {
+    const res = await invoke(badUrl);
+    assert.equal(res.status, 400, badUrl);
+    assert.match(res.json().error, /请求地址无效/);
+  }
+
+  const ok = await invoke('/api/subgraft?__subgraft_path=health');
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json().ok, true);
+});
+
+test('GET /api/rules sends Vary: Origin for explicit allowedOrigins without Origin header and ACAO * for wildcard', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const target = new URL(input);
+    if (target.hostname === 'api.github.com') {
+      if (target.pathname.endsWith('/git/trees/master')) {
+        return new Response(JSON.stringify({ truncated: false, tree: [{ path: 'Clash', type: 'tree', sha: 'c-sha' }] }), { status: 200 });
+      }
+      if (target.pathname.endsWith('/git/trees/c-sha')) {
+        return new Response(JSON.stringify({ truncated: false, tree: [{ path: 'Ruleset', type: 'tree', sha: 'r-sha' }] }), { status: 200 });
+      }
+      if (target.pathname.endsWith('/git/trees/r-sha')) {
+        return new Response(JSON.stringify({ truncated: false, tree: [{ path: 'VaryDemo.list', type: 'blob', size: 10 }] }), { status: 200 });
+      }
+    }
+    return originalFetch(input, init);
+  };
+  const explicitApp = createServer({ sqlitePath: ':memory:', allowedOrigins: ['https://frontend.example'] });
+  const wildcardApp = createServer({ sqlitePath: ':memory:', allowedOrigins: ['*'] });
+  const [explicitUrl, wildcardUrl] = await Promise.all([listen(explicitApp), listen(wildcardApp)]);
+  try {
+    const noOrigin = await originalFetch(explicitUrl + '/api/rules?repo=acl');
+    assert.equal(noOrigin.status, 200);
+    assert.equal(noOrigin.headers.get('vary'), 'Origin');
+    assert.equal(noOrigin.headers.get('access-control-allow-origin'), null);
+
+    const withOrigin = await originalFetch(explicitUrl + '/api/rules?repo=acl', {
+      headers: { Origin: 'https://frontend.example' },
+    });
+    assert.equal(withOrigin.status, 200);
+    assert.equal(withOrigin.headers.get('vary'), 'Origin');
+    assert.equal(withOrigin.headers.get('access-control-allow-origin'), 'https://frontend.example');
+
+    const wildNoOrigin = await originalFetch(wildcardUrl + '/api/rules?repo=acl');
+    assert.equal(wildNoOrigin.status, 200);
+    assert.equal(wildNoOrigin.headers.get('access-control-allow-origin'), '*');
+    assert.equal(wildNoOrigin.headers.get('vary'), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await close(explicitApp, wildcardApp);
+  }
+});
+
+test('extractClashProxiesYaml and fast Clash flow parsing match full YAML semantics across rules, quoted symbols, anchors, and Reality short-id', async () => {
+  const { extractClashProxiesYaml, parseUpstream, parseUpstreamAll } = await import('../src/server/subscriptions.mjs');
+
+  const fullClash = [
+    'port: 7890',
+    'proxies:',
+    '  - { name: "🇭🇰 香港 01 *2", type: trojan, server: hk1.example.com, port: 443, password: "a&b#1", sni: hk1.example.com, network: ws, ws-opts: { path: "/ws?ed=2048", headers: { Host: hk1.example.com } }, alpn: [h2, http/1.1], udp: true, skip-cert-verify: false }',
+    '  - { name: "🇯🇵 日本 02", type: vmess, server: jp2.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111, alterId: 0, cipher: auto, tls: true, udp: true }',
+    'proxy-groups:',
+    '  - name: Proxy',
+    '    type: select',
+    '    proxies: ["🇭🇰 香港 01 *2", "🇯🇵 日本 02"]',
+    'rules:',
+    ...Array.from({ length: 500 }, (_, i) => `  - DOMAIN-SUFFIX,site${i}.example.com,Proxy`),
+    '  - MATCH,Proxy',
+  ].join('\n');
+
+  const slice = extractClashProxiesYaml(fullClash);
+  assert.ok(slice && !slice.includes('rules:') && !slice.includes('proxy-groups:'));
+  const single = await parseUpstream(fullClash, 'clash');
+  assert.equal(single.nodes.length, 2);
+  assert.equal(single.nodes[0].name, '🇭🇰 香港 01 *2');
+  assert.equal(single.nodes[0].password, 'a&b#1');
+  assert.deepEqual(single.nodes[0].alpn, ['h2', 'http/1.1']);
+  assert.equal(single.nodes[0]['ws-opts'].headers.Host, 'hk1.example.com');
+
+  const all = await parseUpstreamAll(fullClash, 'clash');
+  assert.equal(all.conversions.clash.nodes.length, 2);
+  assert.equal(all.conversions.singbox.nodes.length, 2);
+  assert.equal(all.conversions.loon.nodes.length, 2);
+  assert.equal(all.conversions.quantumultx.nodes.length, 2);
+  assert.equal(all.conversions.shadowrocket.nodes.length, 2);
+  assert.equal(all.conversions.xray.nodes.length, 2);
+
+  // YAML anchor/alias outside quotes must bypass slice and still parse cleanly
+  const anchoredClash = [
+    'x-base: &base',
+    '  type: trojan',
+    '  port: 443',
+    '  password: secret',
+    'proxies:',
+    '  - { <<: *base, name: "Anchored HK", server: hk.example.com }',
+  ].join('\n');
+  assert.equal(extractClashProxiesYaml(anchoredClash), null);
+  const anchored = await parseUpstream(anchoredClash, 'clash');
+  assert.equal(anchored.nodes.length, 1);
+  assert.equal(anchored.nodes[0].name, 'Anchored HK');
+  assert.equal(anchored.nodes[0].password, 'secret');
+
+  // Unquoted numeric-looking Reality short-id must preserve leading zeros via Sub-Store normalizer
+  const realityClash = [
+    'proxies:',
+    '  - { name: "Reality-HK", type: vless, server: r.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, servername: www.example.com, flow: xtls-rprx-vision, reality-opts: { public-key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, short-id: 01234567 }, client-fingerprint: chrome }',
+  ].join('\n');
+  const realityAll = await parseUpstreamAll(realityClash, 'clash');
+  assert.equal(realityAll.conversions.singbox.nodes[0].tls.reality.short_id, '01234567');
 });

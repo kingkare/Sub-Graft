@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
+import { singboxDomainResolverTag } from "@/shared/compiler/shared.js";
 import {
   networkStrategyOptions as getNetworkStrategyOptions,
   resolverOptions as getResolverOptions,
@@ -29,6 +30,24 @@ const ruleDownloadOptions = computed(() =>
 );
 
 const defaultDomainResolverOptions = computed(() => getResolverOptions(c.value));
+const defaultDomainResolverTag = computed(() =>
+  singboxDomainResolverTag(rt.value.defaultDomainResolver),
+);
+
+function setDefaultDomainResolver(next) {
+  const tag = String(next ?? "").trim();
+  if (!tag) {
+    updateRoute("defaultDomainResolver", "");
+    return;
+  }
+  const current = rt.value.defaultDomainResolver;
+  updateRoute(
+    "defaultDomainResolver",
+    current && typeof current === "object" && !Array.isArray(current)
+      ? { ...current, server: tag }
+      : tag,
+  );
+}
 
 const networkStrategyOptions = computed(() => getNetworkStrategyOptions(t));
 </script>
@@ -80,12 +99,12 @@ const networkStrategyOptions = computed(() => getNetworkStrategyOptions(t));
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <UiField
           :label="t('默认域名解析器 · default_domain_resolver', 'Default Domain Resolver')"
-          :model-value="rt.defaultDomainResolver || ''"
+          :model-value="defaultDomainResolverTag"
           :options="defaultDomainResolverOptions"
           dropdown
           clearable
           :placeholder="t('自动选择首个非 FakeIP 服务器', 'Auto-select first non-FakeIP server')"
-          @update:model-value="updateRoute('defaultDomainResolver', $event)"
+          @update:model-value="setDefaultDomainResolver($event)"
           @commit="store.save({ markCustom: true })"
         />
         <UiField

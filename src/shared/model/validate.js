@@ -7,6 +7,7 @@ import {
 import {
   FORBIDDEN_KEYS,
   defaultClient,
+  migrateSingboxNativeRouteAnchors,
   hasBuiltinBackendDefault,
   newBuiltinBackend,
   newClashListener,
@@ -160,7 +161,14 @@ export function validateProject(p) {
       usedSubscriptions.add(name.toLowerCase());
       return { ...source, name };
     });
-  clean.customTemplates = ensureIds(p.customTemplates);
+  clean.customTemplates = ensureIds(p.customTemplates).map((tpl) => {
+    if (tpl.client === "singbox" && tpl.config && typeof tpl.config === "object") {
+      const cfg = structuredClone(tpl.config);
+      migrateSingboxNativeRouteAnchors(cfg);
+      return { ...tpl, config: cfg };
+    }
+    return tpl;
+  });
   for (const id of Object.keys(CLIENTS)) {
     const rawSaved = p.clients[id];
     if (id === "xray" && rawSaved === undefined) continue;
@@ -377,6 +385,9 @@ export function validateProject(p) {
       nodes: [],
       nodeWarnings: [],
     };
+    if (id === "singbox") {
+      migrateSingboxNativeRouteAnchors(clean.clients[id]);
+    }
   }
   return clean;
 }

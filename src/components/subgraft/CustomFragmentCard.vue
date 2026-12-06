@@ -15,6 +15,8 @@ const props = defineProps({
   index: { type: Number, required: true },
   name: { type: String, required: true },
   typeBadge: { type: String, required: true },
+  preview: { type: String, default: "" },
+  targetBadge: { type: String, default: "" },
   enabled: { type: Boolean, default: true },
   sortZone: { type: String, required: true },
   format: { type: String, required: true },
@@ -40,6 +42,8 @@ const resolvedDeleteLabel = computed(() => props.deleteLabel || t("删除条目"
     :item-id="item.id ?? index"
     :name="name"
     :type-badge="typeBadge"
+    :preview="preview"
+    :target-badge="targetBadge"
     :disabled="!enabled"
     :sort-zone="sortZone"
     :sort-index="index"

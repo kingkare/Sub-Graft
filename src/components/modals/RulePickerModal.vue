@@ -36,9 +36,11 @@ const githubUrl = computed(() => {
     store.state.repoFolder === "__root__"
       ? ""
       : store.state.repoFolder ||
-        (["meta", "sing"].includes(store.state.repoId)
-          ? "geo/geosite"
-          : repo.prefix.replace(/\/$/, ""));
+        (store.state.repoLoaded === store.state.repoId
+          ? ""
+          : ["meta", "sing"].includes(store.state.repoId)
+            ? "geo/geosite"
+            : repo.prefix.replace(/\/$/, ""));
   const tail = folder
     ? "/" + folder.split("/").map(encodeURIComponent).join("/")
     : "";
@@ -188,7 +190,7 @@ function confirm() {
           size="sm"
           :variant="store.state.repoLoaded ? 'default' : 'soft-primary'"
           :disabled="store.state.repoBusy"
-          @click="store.loadRepo()"
+          @click="store.loadRepo({ force: true })"
         >
           {{ store.state.repoBusy ? t("读取中…", "Loading…") : t("读取仓库", "Load Repository") }}
         </UiButton>

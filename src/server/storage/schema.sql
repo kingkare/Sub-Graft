@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS subgraft_workspace (
   owner TEXT NOT NULL,
   touched BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS subgraft_workspace_touched ON subgraft_workspace (touched);
 
 CREATE TABLE IF NOT EXISTS subgraft_publication (
   id TEXT PRIMARY KEY,
@@ -32,7 +33,8 @@ CREATE TABLE IF NOT EXISTS subgraft_publication (
 CREATE UNIQUE INDEX IF NOT EXISTS subgraft_publication_workspace_client
   ON subgraft_publication (workspace_id, client)
   WHERE workspace_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS subgraft_publication_owner ON subgraft_publication (owner);
+DROP INDEX IF EXISTS subgraft_publication_owner;
+CREATE INDEX IF NOT EXISTS subgraft_publication_owner_client ON subgraft_publication (owner, client);
 CREATE INDEX IF NOT EXISTS subgraft_publication_activity ON subgraft_publication (last_used, created);
 
 CREATE TABLE IF NOT EXISTS subgraft_source_snapshot (

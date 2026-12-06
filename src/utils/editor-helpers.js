@@ -138,7 +138,94 @@ export function indentationEdit(text, start, end, outdent) {
   };
 }
 
+function isWideCodePoint(cp) {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function isZeroWidthCodePoint(cp) {
+  return (
+    cp === 0x200d ||
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f)
+  );
+}
+
+export function visualColumnWidth(lineText, tabSize = 2) {
+  const str = String(lineText ?? "");
+  const step = Math.max(1, Number(tabSize) || 2);
+  let col = 0;
+  for (const ch of str) {
+    const cp = ch.codePointAt(0);
+    if (cp === 9) {
+      col += step - (col % step);
+    } else if (isZeroWidthCodePoint(cp)) {
+      continue;
+    } else if (isWideCodePoint(cp)) {
+      col += 2;
+    } else {
+      col += 1;
+    }
+  }
+  return col;
+}
+
+export function applyTextareaEdit(editor, edit, execCommand) {
+  const prev = editor.value;
+  const next = prev.slice(0, edit.start) + edit.text + prev.slice(edit.end);
+  const cursor = edit.cursor ?? edit.start + edit.text.length;
+  const selectionEnd = edit.selectionEnd ?? cursor;
+  if (next === prev) {
+    editor.setSelectionRange(cursor, selectionEnd);
+    return { next, cursor, selectionEnd, changed: false, appliedNatively: true };
+  }
+  const runCommand =
+    execCommand ??
+    (typeof document !== "undefined" && typeof document.execCommand === "function"
+      ? document.execCommand.bind(document)
+      : null);
+  let appliedNatively = false;
+  if (runCommand) {
+    if (typeof document !== "undefined" && document.activeElement !== editor) {
+      editor.focus?.({ preventScroll: true });
+    }
+    editor.setSelectionRange(edit.start, edit.end);
+    try {
+      const ok =
+        edit.text === ""
+          ? runCommand("delete")
+          : runCommand("insertText", false, edit.text);
+      if (ok && editor.value === next) {
+        appliedNatively = true;
+      }
+    } catch {
+      appliedNatively = false;
+    }
+    if (appliedNatively) {
+      editor.setSelectionRange(cursor, selectionEnd);
+    } else if (editor.value !== prev) {
+      editor.value = next;
+    }
+  }
+  return { next, cursor, selectionEnd, changed: true, appliedNatively };
+}
+
 export function editorDiagnostic(message, text) {
+  const raw = String(text ?? "");
+  const normalized = raw.replace(/\r\n?/g, "\n");
   const yaml = message.match(/line\s+(\d+),?\s+column\s+(\d+)/i);
   const json = message.match(
     /position\s+(\d+)(?:\s+\(line\s+(\d+)\s+column\s+(\d+)\))?/i,
@@ -153,61 +240,75 @@ export function editorDiagnostic(message, text) {
         : 0;
   let column = yaml ? Number(yaml[2]) : json?.[3] ? Number(json[3]) : 0;
   let rawOffset = json ? Number(json[1]) : null;
+  let offsetSource = raw;
   if (json && !line) {
-    const prefix = text.slice(0, rawOffset).split(/\r?\n/);
+    const prefix = raw.slice(0, rawOffset).replace(/\r\n?/g, "\n").split("\n");
     line = prefix.length;
     column = prefix.at(-1).length + 1;
   }
-  if (!line && /unexpected end of json|unterminated/i.test(message))
-    rawOffset = text.length;
+  if (!line && /unexpected end of json|unterminated/i.test(message)) {
+    rawOffset = normalized.length;
+    offsetSource = normalized;
+  }
   if (!line && rawOffset === null) {
     const v8 = message.match(
       /unexpected token '([\s\S]+?)',\s*(\.\.\.)?"([\s\S]+?)"(?:\.\.\.)?\s+is not valid JSON/i,
     );
     if (v8) {
       const [, token, hasLeadEllipsis, snippet] = v8;
-      const snipIdx = text.indexOf(snippet);
+      const normSnippet = snippet.replace(/\r\n?/g, "\n");
+      const normToken = token.replace(/\r\n?/g, "\n");
+      const snipIdx = normalized.indexOf(normSnippet);
       if (snipIdx >= 0) {
         const target = hasLeadEllipsis
-          ? Math.min(10, Math.max(0, snippet.length - token.length))
+          ? Math.min(10, Math.max(0, normSnippet.length - normToken.length))
           : 0;
         let best = -1;
-        let pos = snippet.indexOf(token);
+        let pos = normSnippet.indexOf(normToken);
         while (pos >= 0) {
           if (best < 0 || Math.abs(pos - target) < Math.abs(best - target)) {
             best = pos;
           }
-          pos = snippet.indexOf(token, pos + 1);
+          pos = normSnippet.indexOf(normToken, pos + 1);
         }
         rawOffset = snipIdx + Math.max(0, best);
+        offsetSource = normalized;
       }
     }
   }
   if (!line && rawOffset === null) {
     const token = message.match(/unexpected token ['"]([\s\S]+?)['"]/i)?.[1];
-    if (token) rawOffset = text.indexOf(token);
+    if (token) {
+      rawOffset = normalized.indexOf(token.replace(/\r\n?/g, "\n"));
+      offsetSource = normalized;
+    }
   }
   if (!line && rawOffset === null) {
     const field = message
       .match(/(?:此部分不包含配置字段：|does not (?:include|contain)[^:：]*[:：]\s*)(.+)/i)?.[1]
       ?.trim();
-    if (field)
+    if (field) {
       rawOffset =
         ['"' + field + '"', field + ":", "[" + field + "]"]
-          .map((key) => text.indexOf(key))
+          .map((key) => normalized.indexOf(key))
           .find((position) => position >= 0) ?? null;
+      offsetSource = normalized;
+    }
   }
   if (!line && rawOffset !== null && rawOffset >= 0) {
-    const prefix = text.slice(0, rawOffset).split(/\r?\n/);
+    const prefix = offsetSource.slice(0, rawOffset).replace(/\r\n?/g, "\n").split("\n");
     line = prefix.length;
     column = prefix.at(-1).length + 1;
   }
-  const chunks = text.match(/[^\n]*(?:\n|$)/g) || [];
+  const chunks = normalized.match(/[^\n]*(?:\n|$)/g) || [];
   const offset = line
-    ? chunks
-        .slice(0, line - 1)
-        .reduce((sum, chunk) => sum + chunk.length, 0) +
-      Math.max(0, column - 1)
+    ? Math.min(
+        normalized.length,
+        chunks
+          .slice(0, line - 1)
+          .reduce((sum, chunk) => sum + chunk.length, 0) +
+          Math.max(0, column - 1),
+      )
     : 0;
   return { message, line, column, offset };
 }

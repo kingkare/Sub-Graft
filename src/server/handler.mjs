@@ -85,19 +85,24 @@ export function createHandler(options) {
       if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.startsWith('//') || rawUrl.startsWith('/\\')) {
         return sendJson(400, { error: '请求地址无效' });
       }
-      const host = req.headers.host || '127.0.0.1';
-      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      const host = typeof req.headers.host === 'string' && req.headers.host ? req.headers.host : '127.0.0.1';
+      if (/[\x00-\x20\x7f@]/.test(host)) {
+        return sendJson(400, { error: '请求地址无效' });
+      }
+      const forwardedProto = options.trustProxy
+        ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
+        : '';
       const scheme = req.socket?.encrypted || forwardedProto === 'https' ? 'https' : 'http';
       const requestOrigin = scheme + '://' + host;
       const base = new URL(requestOrigin);
-      if (base.pathname !== '/' || base.search || base.hash) {
+      if (base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
         return sendJson(400, { error: '请求地址无效' });
       }
       const url = new URL(rawUrl, base);
       if (url.origin !== base.origin) {
         return sendJson(400, { error: '请求地址无效' });
       }
-      const publicUrl = options.publicUrl || requestOrigin;
+      const publicUrl = options.publicUrl || base.origin;
       const ip = options.clientIp?.(req) || req.socket?.remoteAddress || 'local';
       const profile = url.pathname.match(/^\/s\/([A-Za-z0-9_-]{32})$/);
       if (url.pathname.startsWith('/s/') && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -135,17 +140,24 @@ export function createHandler(options) {
         const allowAnyOrigin = options.allowedOrigins.includes('*');
         const trustedOrigin = Boolean(origin && (allowAnyOrigin || options.allowedOrigins.includes(origin)));
         const sameHostOrigin = scheme === 'https'
-          ? origin === 'https://' + host
-          : origin === 'http://' + host || origin === 'https://' + host;
+          ? origin === 'https://' + base.host
+          : origin === 'http://' + base.host || origin === 'https://' + base.host;
         if (!trustedOrigin && ((origin && !sameHostOrigin && origin !== publicUrl) || req.headers['sec-fetch-site'] === 'cross-site')) {
           return sendJson(403, { error: '拒绝跨站请求' });
+        }
+        const hasExplicitOrigins = options.allowedOrigins.length > 0 && !allowAnyOrigin;
+        if (hasExplicitOrigins) {
+          res.setHeader('Vary', 'Origin');
         }
         if (trustedOrigin) {
           res.setHeader('Access-Control-Allow-Origin', allowAnyOrigin ? '*' : origin);
           res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
           res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept-Language, X-SubGraft-Management, X-SubGraft-Browser');
-          if (!allowAnyOrigin) res.setHeader('Vary', 'Origin');
-          if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+          if (req.method === 'OPTIONS') {
+            res.setHeader('Access-Control-Max-Age', '600');
+            res.writeHead(204);
+            return res.end();
+          }
         }
         if (req.method === 'GET' && url.pathname === '/api/health') {
           const userStorage = options.allowUserStorage
@@ -172,7 +184,10 @@ export function createHandler(options) {
               url.searchParams.has('folder') ? url.searchParams.get('folder') : undefined,
               { githubToken: options.githubToken },
             ),
-            { 'Cache-Control': 'public, max-age=300, stale-while-revalidate=600' },
+            {
+              'Cache-Control': 'public, max-age=300, stale-while-revalidate=600',
+              ...(allowAnyOrigin && { 'Access-Control-Allow-Origin': '*' }),
+            },
           );
         }
         if (req.method === 'POST') {
@@ -252,13 +267,13 @@ export function createHandler(options) {
       }
       return sendJson(404, { error: '文件不存在' });
     } catch (error) {
-      const status = error.status || (error.code === 'ENOENT' ? 404 : error.code === 'ERR_INVALID_URL' ? 400 : error.code ? 503 : 400);
+      const status = error?.status || (error?.code === 'ENOENT' ? 404 : error?.code === 'ERR_INVALID_URL' ? 400 : error?.code ? 503 : 400);
       if (status === 429 || status === 503) res.setHeader('Retry-After', '60');
       sendJson(status, {
-        ...(error.publicCode && { code: error.publicCode }),
-        error: status === 404 && !error.status ? '文件不存在'
-          : status >= 500 && !error.status ? '服务暂不可用'
-          : error.code === 'ERR_INVALID_URL' ? '请求地址无效' : error.message,
+        ...(error?.publicCode && { code: error.publicCode }),
+        error: status === 404 && !error?.status ? '文件不存在'
+          : status >= 500 && !error?.status ? '服务暂不可用'
+          : error?.code === 'ERR_INVALID_URL' ? '请求地址无效' : (error?.message || '服务暂不可用'),
       });
     }
     });

@@ -97,8 +97,9 @@ export function publicationOptions(env = process.env, { openDatabase, driver: fo
     throw Error('公共模式需要配置公开站点地址和存储密钥');
   }
   const postgresStorageEnabled = allowPostgresStorage ?? env.SUBGRAFT_ALLOW_POSTGRES_STORAGE !== '0';
+  const trustProxy = env.SUBGRAFT_TRUST_PROXY === '1' || env.VERCEL === '1';
   const options = {
-    publicMode, driver, publicUrl, openDatabase,
+    publicMode, trustProxy, driver, publicUrl, openDatabase,
     sqlitePath: path.resolve(env.SUBGRAFT_SQLITE_PATH || '.runtime/subgraft.sqlite'),
     databaseUrl, databaseAuthToken, key: env.SUBGRAFT_STORAGE_KEY,
     allowedOrigins: parseAllowedOrigins(env.SUBGRAFT_ALLOWED_ORIGINS),
@@ -656,12 +657,16 @@ export function createPublications(options, compileRequest) {
   }
 
   async function authorizeManagement(db, management, ip) {
-    await chargeApi(ip);
     const now = Date.now();
     const lookup = (tx) => getAccess(tx, management, now);
-    return protection?.authorizeManagement
-      ? protection.authorizeManagement(db, ip, now, lookup)
-      : lookup(db);
+    if (protection?.authorizeManagement) {
+      if (!protection.chargesApiInAuthorize) await chargeApi(ip);
+      return protection.authorizeManagement(db, ip, now, lookup, {
+        includeApi: Boolean(protection.chargesApiInAuthorize),
+      });
+    }
+    await chargeApi(ip);
+    return lookup(db);
   }
 
   async function enrollReadToken(db, vault, management, row, saved, readToken) {
@@ -1021,14 +1026,17 @@ export function createPublications(options, compileRequest) {
     }
     const placeholders = entries.map(() => '?').join(', ');
     const snapshots = await tx.all(
-      `SELECT id, version FROM subgraft_source_snapshot WHERE id IN (${placeholders})`,
+      `SELECT id, version, updated FROM subgraft_source_snapshot WHERE id IN (${placeholders})`,
       ...entries.map(([id]) => id),
     );
     if (snapshots.length !== entries.length) return false;
-    const currentById = new Map(snapshots.map((item) => [item.id, item.version]));
+    const currentById = new Map(snapshots.map((item) => [item.id, item]));
     return entries.every(([id, version]) => {
       const current = currentById.get(id);
-      return Boolean(current) && current === version;
+      if (!current || !current.version || current.version !== version) return false;
+      if (current.updated === null || current.updated === undefined) return false;
+      const updated = Number(current.updated);
+      return Number.isFinite(updated) && now - updated < maxAge;
     });
   }
 
@@ -1186,29 +1194,115 @@ export function createPublications(options, compileRequest) {
         );
       }
     });
-    const jobs = await db.transaction(async (tx) => {
-      const jobs = await tx.all('SELECT * FROM subgraft_cleanup WHERE due <= ? ORDER BY due ASC LIMIT 12', now);
-      for (const job of jobs) await tx.all('UPDATE subgraft_cleanup SET due = ? WHERE id = ?', now + 3600000, job.id);
-      return jobs;
-    });
+    const batchSize = Math.max(1, Math.min(50, Number(options.cleanupBatchSize) || 50));
+    const maxJobs = Math.max(batchSize, Number(options.cleanupMaxJobs) || 400);
+    const maxRemoteJobs = Math.max(1, Number(options.cleanupMaxRemoteJobs) || maxJobs);
+    const timeBudgetMs = Math.max(1000, Number(options.cleanupTimeBudgetMs) || 20000);
+    const deadline = now + timeBudgetMs;
+    let processed = 0;
+    let remoteProcessed = 0;
     let failed = 0;
-    for (const job of jobs) {
-      try {
-        const id = job.object_key.split('/')[1];
-        await objects.remove(publicationBinding({ binding: job.binding, id }, vault).storage, job.object_key);
-        await db.all('DELETE FROM subgraft_cleanup WHERE id = ?', job.id);
-      } catch {
+
+    while (processed < maxJobs && (processed === 0 || Date.now() < deadline)) {
+      const remaining = maxJobs - processed;
+      const limit = Math.min(batchSize, remaining);
+      const jobs = await db.transaction(async (tx) => {
+        const rows = await tx.all('SELECT * FROM subgraft_cleanup WHERE due <= ? ORDER BY due ASC LIMIT ?', now, limit);
+        if (rows.length) {
+          const placeholders = rows.map(() => '?').join(', ');
+          await tx.all(
+            `UPDATE subgraft_cleanup SET due = ? WHERE id IN (${placeholders})`,
+            now + 3600000,
+            ...rows.map((job) => job.id),
+          );
+        }
+        return rows;
+      });
+      if (!jobs.length) break;
+
+      const d1Jobs = [];
+      const remoteJobs = [];
+      const deferredIds = [];
+      const deleteIds = [];
+      const retryUpdates = [];
+      const recordFailure = (job) => {
         failed++;
         const attempts = Number(job.attempts) + 1;
         if (attempts >= 12) {
-          await db.all('DELETE FROM subgraft_cleanup WHERE id = ?', job.id);
+          deleteIds.push(job.id);
         } else {
-          await db.all('UPDATE subgraft_cleanup SET due = ?, attempts = ? WHERE id = ?',
-            now + Math.min(day * 7, 3600000 * 2 ** Math.min(attempts, 8)), attempts, job.id);
+          retryUpdates.push({
+            id: job.id,
+            attempts,
+            due: now + Math.min(day * 7, 3600000 * 2 ** Math.min(attempts, 8)),
+          });
+        }
+      };
+
+      for (const job of jobs) {
+        try {
+          const id = job.object_key.split('/')[1];
+          const storage = publicationBinding({ binding: job.binding, id }, vault).storage;
+          if (storage.type === 'd1' && typeof objects.removeBatch === 'function') {
+            d1Jobs.push({ job, storage });
+          } else if (remoteProcessed + remoteJobs.length < maxRemoteJobs) {
+            remoteJobs.push({ job, storage });
+          } else {
+            deferredIds.push(job.id);
+          }
+        } catch {
+          processed++;
+          recordFailure(job);
         }
       }
+
+      if (d1Jobs.length) {
+        processed += d1Jobs.length;
+        try {
+          await objects.removeBatch(d1Jobs.map(({ job }) => job.object_key));
+          for (const { job } of d1Jobs) deleteIds.push(job.id);
+        } catch {
+          for (const { job } of d1Jobs) recordFailure(job);
+        }
+      }
+
+      if (remoteJobs.length) {
+        processed += remoteJobs.length;
+        remoteProcessed += remoteJobs.length;
+        const results = await mapSources(remoteJobs, options.concurrency, async ({ job, storage }) => {
+          try {
+            await objects.remove(storage, job.object_key);
+            return { job, ok: true };
+          } catch {
+            return { job, ok: false };
+          }
+        });
+        for (const { job, ok } of results) {
+          if (ok) deleteIds.push(job.id);
+          else recordFailure(job);
+        }
+      }
+
+      if (deleteIds.length || retryUpdates.length || deferredIds.length) {
+        await db.transaction(async (tx) => {
+          if (deleteIds.length) {
+            const placeholders = deleteIds.map(() => '?').join(', ');
+            await tx.all(`DELETE FROM subgraft_cleanup WHERE id IN (${placeholders})`, ...deleteIds);
+          }
+          for (const item of retryUpdates) {
+            await tx.all('UPDATE subgraft_cleanup SET due = ?, attempts = ? WHERE id = ?', item.due, item.attempts, item.id);
+          }
+          if (deferredIds.length) {
+            const placeholders = deferredIds.map(() => '?').join(', ');
+            await tx.all(`UPDATE subgraft_cleanup SET due = ? WHERE id IN (${placeholders})`, now, ...deferredIds);
+          }
+        });
+      }
+
+      if (jobs.length < limit || deferredIds.length) break;
+      if (remoteProcessed >= maxRemoteJobs && options.embeddedStorageType !== 'd1') break;
     }
-    return { processed: jobs.length, failed };
+    return { processed, failed };
   }
 
   return { publish, manage, pull, fetchSources, verifyBrowser, testStorage, cleanup, chargeApi, close: async () => {

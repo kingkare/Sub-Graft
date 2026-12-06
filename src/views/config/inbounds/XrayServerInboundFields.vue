@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from "vue";
+import { computed, toRaw, useId } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import {
@@ -31,7 +31,22 @@ const props = defineProps({
 const store = useSubGraft();
 const { t } = useI18n();
 
-const itemKey = computed(() => props.item.id ?? props.item.tag ?? props.item.type);
+const instanceId = useId();
+const fallbackKeys = new WeakMap();
+let fallbackSeq = 0;
+
+function stableFallbackKey(item) {
+  const raw = toRaw(item);
+  if (!raw || typeof raw !== "object") return instanceId;
+  let key = fallbackKeys.get(raw);
+  if (!key) {
+    key = `${instanceId}-${++fallbackSeq}`;
+    fallbackKeys.set(raw, key);
+  }
+  return key;
+}
+
+const itemKey = computed(() => props.item.id ?? stableFallbackKey(props.item));
 const isWireguard = computed(() => props.item.type === "wireguard");
 const isHysteria = computed(() => props.item.type === "hysteria");
 const isShadowsocks = computed(() => props.item.type === "shadowsocks");
@@ -95,19 +110,39 @@ const tlsMinVersionOptions = computed(() => [
 ]);
 
 const securityOptions = computed(() => {
-  if (isHysteria.value) {
-    return [["tls", "TLS"]];
+  const base = isHysteria.value
+    ? [["tls", "TLS"]]
+    : supportsReality.value
+      ? [
+          ["none", t("无 · none", "None")],
+          ["tls", "TLS"],
+          ["reality", "REALITY"],
+        ]
+      : [
+          ["none", t("无 · none", "None")],
+          ["tls", "TLS"],
+        ];
+  const current = effectiveSecurity.value;
+  if (!base.some(([v]) => v === current)) {
+    const label =
+      current === "reality"
+        ? "REALITY"
+        : current === "none"
+          ? t("无 · none", "None")
+          : current;
+    return [...base, [current, label]];
   }
-  return supportsReality.value
-    ? [
-        ["none", t("无 · none", "None")],
-        ["tls", "TLS"],
-        ["reality", "REALITY"],
-      ]
-    : [
-        ["none", t("无 · none", "None")],
-        ["tls", "TLS"],
-      ];
+  return base;
+});
+
+const securityHelp = computed(() => {
+  if (effectiveSecurity.value === "reality" && !supportsReality.value) {
+    return t(
+      "REALITY 仅支持 raw / xhttp / grpc 传输方式，请切换传输方式或改用 TLS。",
+      "REALITY only supports raw, xhttp, or grpc transport. Switch transport or change security to TLS.",
+    );
+  }
+  return "";
 });
 
 function generateUuid() {
@@ -906,6 +941,7 @@ function onTransportChange(val) {
         :label="t('传输层安全 · security', 'Security')"
         :model-value="effectiveSecurity"
         :options="securityOptions"
+        :help="securityHelp"
         inline
         compact
         @update:model-value="item.security = $event"

@@ -4,6 +4,7 @@ import { provideSubGraft, shouldShowBackendPrompt } from "@/stores";
 import { builtinBackendAddress, hasBuiltinBackend, parseBackendQueryParam } from "@/utils/api.js";
 import { APP_NAME, APP_VERSION_TAG } from "@/utils/app-info.js";
 import { useDragSort } from "@/composables/use-drag-sort.js";
+import { useMobileChrome } from "@/composables/use-mobile-chrome.js";
 import UiScrollbar from "@/components/ui/UiScrollbar.vue";
 import AppTopbar from "@/components/layout/AppTopbar.vue";
 import AppSidebar from "@/components/layout/AppSidebar.vue";
@@ -61,8 +62,14 @@ const configRouteKey = computed(
   () => `${store.state.page}:${store.state.project.client}`,
 );
 
+const mobileChrome = useMobileChrome({
+  scrollTarget: mainRef,
+  disabled: () => isPreviewPage.value,
+});
+
 function resetMainScroll() {
   if (mainRef.value) mainRef.value.scrollTop = 0;
+  mobileChrome.reset();
 }
 
 watch(
@@ -71,6 +78,8 @@ watch(
     resetMainScroll();
   },
 );
+
+let stopWorkspaceSync = null;
 
 const systemTheme =
   typeof matchMedia === "function"
@@ -99,7 +108,7 @@ onMounted(() => {
   } else if (!queryBackend && shouldShowBackendPrompt(store.state.project)) {
     store.openModal("backend-welcome", welcomeTitle);
   }
-  watch(
+  stopWorkspaceSync = watch(
     () => [store.state.project.publicationScope, store.state.project.backend],
     () => {
       void store
@@ -128,6 +137,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopWorkspaceSync?.();
+  stopWorkspaceSync = null;
   systemTheme?.removeEventListener("change", syncTheme);
   window.removeEventListener("keydown", store.handleHistoryKeydown);
   window.removeEventListener("focusout", store.endEditGroup);
@@ -138,11 +149,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="subgraft-shell mx-auto flex h-dvh min-h-0 w-[min(960px,calc(100vw-56px))] flex-col justify-center gap-2.5 max-[1050px]:w-[calc(100vw-32px)]">
+  <div
+    class="subgraft-shell mx-auto flex h-dvh min-h-0 w-[min(960px,calc(100vw-56px))] flex-col justify-center gap-2.5 max-[1050px]:w-[calc(100vw-32px)]"
+    :data-app-view="store.state.appView"
+    :data-mobile-chrome-hidden="mobileChrome.hidden.value ? 'true' : 'false'"
+    :data-mobile-scrolled="mobileChrome.scrolled.value ? 'true' : 'false'"
+  >
     <AppTopbar />
 
     <div
-      class="isolate flex min-h-0 w-full flex-col overflow-hidden rounded-[var(--radius-frame)] border border-frame-border bg-window shadow-frame max-md:col-span-2 max-md:row-start-2 max-md:rounded-none max-md:border-0 max-md:shadow-none md:h-[min(660px,calc(100dvh-132px))]"
+      class="flex min-h-0 w-full flex-col overflow-hidden rounded-[var(--radius-frame)] border border-frame-border bg-window shadow-frame max-md:h-full max-md:flex-1 max-md:rounded-none max-md:border-0 max-md:shadow-none md:isolate md:h-[min(660px,calc(100dvh-132px))]"
     >
       <div class="flex h-0 min-h-0 flex-1 flex-col overflow-hidden bg-window md:flex-row">
         <AppSidebar v-if="store.state.appView === 'config'" />
@@ -151,15 +167,17 @@ onBeforeUnmount(() => {
           <main
             ref="mainRef"
             id="main-content"
+            :data-view="store.state.appView"
+            :data-preview="isPreviewPage ? 'true' : undefined"
             :class="[
-              'min-h-0 min-w-0 flex-1 overscroll-contain [overflow-anchor:none]',
+              'subgraft-main min-h-0 min-w-0 flex-1 overscroll-contain [overflow-anchor:none]',
               isPreviewPage
-                ? 'flex flex-col overflow-hidden px-6 pt-5 pb-3 max-md:px-3.5 max-md:pt-3'
+                ? 'flex flex-col overflow-hidden px-6 pt-5 pb-3'
                 : store.state.appView === 'convert'
                   ? 'flex flex-col overflow-y-auto md:overflow-hidden'
                   : store.state.appView === 'settings'
-                    ? 'overflow-y-auto px-8 pt-6 pb-14 max-[1050px]:px-6 max-md:px-3.5 max-md:py-3'
-                    : 'overflow-y-auto px-6 pt-5 pb-14 max-md:px-3.5 max-md:py-3',
+                    ? 'overflow-y-auto px-8 pt-6 pb-14 max-[1050px]:px-6'
+                    : 'overflow-y-auto px-6 pt-5 pb-14',
             ]"
           >
           <KeepAlive>
@@ -207,6 +225,7 @@ onBeforeUnmount(() => {
       :visible="store.state.toast.visible"
       :message="store.state.toast.message"
       :actions="store.state.toast.actions"
+      :chrome-hidden="mobileChrome.hidden.value"
       @dismiss="store.dismissToast()"
     />
   </div>

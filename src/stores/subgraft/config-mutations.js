@@ -549,7 +549,6 @@ export function createConfigMutations({
     if (next) cfg.value.inlineNodes = true;
     else delete cfg.value.inlineNodes;
     state.previewEdited = false;
-    state.committedPreview = undefined;
     save({ immediatePersist: true });
   }
 
@@ -559,7 +558,6 @@ export function createConfigMutations({
     if (cfg.value.excludeSubscriptionNodes === next) return;
     cfg.value.excludeSubscriptionNodes = next;
     state.previewEdited = false;
-    state.committedPreview = undefined;
     save({ immediatePersist: true });
   }
 

@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
+import { singboxDomainResolverTag } from "@/shared/compiler/shared.js";
 import {
   detourOptions as getDetourOptions,
   resolverOptions as getResolverOptions,
@@ -25,6 +26,24 @@ function setGen(key, value) {
 const detourOptions = computed(() => getDetourOptions(store));
 
 const resolverOptions = computed(() => getResolverOptions(c.value));
+const ntpDomainResolverTag = computed(() =>
+  singboxDomainResolverTag(g.value.ntpDomainResolver),
+);
+
+function setNtpDomainResolver(next) {
+  const tag = String(next ?? "").trim();
+  if (!tag) {
+    setGen("ntpDomainResolver", "");
+    return;
+  }
+  const current = g.value.ntpDomainResolver;
+  setGen(
+    "ntpDomainResolver",
+    current && typeof current === "object" && !Array.isArray(current)
+      ? { ...current, server: tag }
+      : tag,
+  );
+}
 
 const logLevelOptions = computed(() => [
   ["trace", t("trace", "Trace")],
@@ -207,14 +226,14 @@ const certStoreOptions = computed(() => [
         />
         <UiField
           :label="t('域名解析器 · domain_resolver', 'Domain Resolver')"
-          :model-value="g.ntpDomainResolver || ''"
+          :model-value="ntpDomainResolverTag"
           :options="resolverOptions"
           dropdown
           clearable
           inline
           wide
           :placeholder="t('跟随路由默认', 'Follow route default')"
-          @update:model-value="setGen('ntpDomainResolver', $event)"
+          @update:model-value="setNtpDomainResolver($event)"
           @commit="store.save({ markCustom: true })"
         />
       </div>

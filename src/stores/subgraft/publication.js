@@ -114,8 +114,26 @@ export function createPublicationController({
 }) {
   const currentLocale = () => locale?.value ?? resolveLocale(state?.project?.preferences?.locale);
   const tr = (zh, en) => (t ? t(zh, en) : tx(zh, en, currentLocale()));
-  const registry = ref(load(registryKey, {}));
+  function readRawRegistry() {
+    try {
+      return typeof localStorage === "undefined" ? null : localStorage.getItem(registryKey);
+    } catch {
+      return null;
+    }
+  }
+
+  let lastRegistryRaw = readRawRegistry();
+  const registry = ref((() => {
+    try {
+      const parsed = lastRegistryRaw === null ? null : JSON.parse(lastRegistryRaw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  })());
   let pendingTokens = load(pendingTokensKey, {});
+  let cachedBrowserToken = "";
+  let cachedBrowserStorage = null;
   const health = new Map();
   const verifications = ref(new Map());
   const verificationTimers = new Map();
@@ -127,10 +145,12 @@ export function createPublicationController({
   const syncing = ref(false);
   const batchPublishing = ref(false);
   let latestSync = 0;
+  let activeSync = null;
   const storageDrafts = new Map();
 
   function invalidateInFlightSync() {
     latestSync++;
+    activeSync = null;
     syncing.value = false;
   }
 
@@ -150,7 +170,15 @@ export function createPublicationController({
     const next = loadRegistryBase();
     mutate(next);
     registry.value = next;
-    return persist(registryKey, next);
+    const serialized = JSON.stringify(next);
+    try {
+      localStorage.setItem(registryKey, serialized);
+      lastRegistryRaw = serialized;
+      return true;
+    } catch {
+      lastRegistryRaw = readRawRegistry();
+      return false;
+    }
   }
   const versionKey = (client = state.project.client, base = state.project.backend) =>
     JSON.stringify([state.project.publicationScope, client, resolveApiBase(base)]);
@@ -210,7 +238,8 @@ export function createPublicationController({
   }
 
   function hasVerification(base = state.project.backend) {
-    return (verifications.value.get(base)?.expires || 0) > Date.now();
+    const cacheKey = resolveApiBase(base);
+    return (verifications.value.get(cacheKey)?.expires || 0) > Date.now();
   }
 
   async function backendApi(path, data, requestHeaders, base = state.project.backend) {
@@ -218,26 +247,27 @@ export function createPublicationController({
     if (!["/api/source", "/api/publish", "/api/storage/test", "/api/verify"].includes(path) || requestHeaders?.["X-SubGraft-Management"]) {
       return api(path, data, { base, headers: requestHeaders });
     }
-    const verification = !data.challenge && hasVerification(base) ? verifications.value.get(base).token : undefined;
+    const cacheKey = resolveApiBase(base);
+    const verification = !data.challenge && hasVerification(cacheKey) ? verifications.value.get(cacheKey).token : undefined;
     try {
       const result = await api(path, { ...data, verification }, { base, headers: { ...headers(), ...requestHeaders } });
       if (result.verification) {
         const { token, expires } = result.verification;
-        verifications.value.set(base, { token, expires });
-        clearTimeout(verificationTimers.get(base));
+        verifications.value.set(cacheKey, { token, expires });
+        clearTimeout(verificationTimers.get(cacheKey));
         const timer = setTimeout(() => {
-          if (verificationTimers.get(base) === timer) verificationTimers.delete(base);
-          if (verifications.value.get(base)?.token === token) verifications.value.delete(base);
+          if (verificationTimers.get(cacheKey) === timer) verificationTimers.delete(cacheKey);
+          if (verifications.value.get(cacheKey)?.token === token) verifications.value.delete(cacheKey);
         }, Math.max(0, expires - Date.now()));
         timer?.unref?.();
-        verificationTimers.set(base, timer);
+        verificationTimers.set(cacheKey, timer);
       }
       return result;
     } catch (error) {
       if (verification && error.status === 403) {
-        clearTimeout(verificationTimers.get(base));
-        verificationTimers.delete(base);
-        verifications.value.delete(base);
+        clearTimeout(verificationTimers.get(cacheKey));
+        verificationTimers.delete(cacheKey);
+        verifications.value.delete(cacheKey);
       }
       throw error;
     }
@@ -245,7 +275,8 @@ export function createPublicationController({
 
   async function backendInfo(base = state.project.backend, fresh = false) {
     if (!hasActiveBackend(base)) throw Error(tr("尚未配置发布后端，请先添加自定义后端地址", "No publishing backend configured. Please add a custom backend URL first."));
-    const cached = health.get(base);
+    const cacheKey = resolveApiBase(base);
+    const cached = health.get(cacheKey);
     if (!cached || fresh || Date.now() >= cached.expiresAt) {
       const entry = { expiresAt: Date.now() + HEALTH_TTL_MS, promise: null };
       entry.promise = backendApi("/api/health", undefined, undefined, base)
@@ -255,12 +286,12 @@ export function createPublicationController({
           return info;
         })
         .catch((error) => {
-          if (health.get(base) === entry) health.delete(base);
+          if (health.get(cacheKey) === entry) health.delete(cacheKey);
           throw error;
         });
-      health.set(base, entry);
+      health.set(cacheKey, entry);
     }
-    return health.get(base).promise;
+    return health.get(cacheKey).promise;
   }
 
   function requiredSiteKey(info, base = state.project.backend) {
@@ -359,12 +390,18 @@ export function createPublicationController({
   });
 
   function headers(management) {
-    let browser = load(browserKey, "");
-    if (!validToken(browser)) {
-      browser = createToken();
-      persist(browserKey, browser);
+    const storage = typeof localStorage !== "undefined" ? localStorage : null;
+    if (storage !== cachedBrowserStorage || !validToken(cachedBrowserToken)) {
+      cachedBrowserStorage = storage;
+      const saved = load(browserKey, "");
+      if (validToken(saved)) {
+        cachedBrowserToken = saved;
+      } else {
+        cachedBrowserToken = createToken();
+        persist(browserKey, cachedBrowserToken);
+      }
     }
-    return { "X-SubGraft-Browser": browser, ...(management && { "X-SubGraft-Management": management }) };
+    return { "X-SubGraft-Browser": cachedBrowserToken, ...(management && { "X-SubGraft-Management": management }) };
   }
 
   async function publishConfig(storage, challenge, { asNew = false, client: targetClient = state.project.client, silent = false } = {}) {
@@ -546,14 +583,39 @@ export function createPublicationController({
       async function worker() {
         while (cursor < targets.length) {
           const [client, name] = targets[cursor++];
+          if (scopeBackendKey() !== startScopeBackend) {
+            failed.push({
+              client,
+              name,
+              error: tr("当前项目或后端已切换", "The active project or backend has changed"),
+            });
+            continue;
+          }
           try {
+            let didUpdate = false;
+            const pub = publicationFor(client);
+            if (!pub || pub.stale) continue;
             if (hasUnpublishedChangesFor(client)) {
               await publishConfig(undefined, undefined, { client, silent: true });
+              didUpdate = true;
             }
-            if (scopeBackendKey() === startScopeBackend && !publicationFor(client)?.url) {
+            if (scopeBackendKey() !== startScopeBackend) {
+              if (didUpdate) {
+                updated.push({ client, name });
+              } else {
+                failed.push({
+                  client,
+                  name,
+                  error: tr("当前项目或后端已切换", "The active project or backend has changed"),
+                });
+              }
+              continue;
+            }
+            if (!publicationFor(client)?.url) {
               await manage("rotate", { client, silent: true });
+              didUpdate = true;
             }
-            updated.push({ client, name });
+            if (didUpdate) updated.push({ client, name });
           } catch (err) {
             failed.push({ client, name, error: err?.message || tr("更新失败", "Update failed") });
           }
@@ -561,11 +623,15 @@ export function createPublicationController({
       }
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
       if (!failed.length) {
-        toast(
-          updated.length === 1
-            ? tr(`已更新 ${updated[0].name} 配置`, `Updated ${updated[0].name} config`)
-            : tr(`已更新全部 ${updated.length} 个客户端配置`, `Updated all ${updated.length} client configs`),
-        );
+        if (!updated.length) {
+          toast(tr("所有已发布客户端的配置均已是最新", "All published client configs are already up to date"));
+        } else {
+          toast(
+            updated.length === 1
+              ? tr(`已更新 ${updated[0].name} 配置`, `Updated ${updated[0].name} config`)
+              : tr(`已更新全部 ${updated.length} 个客户端配置`, `Updated all ${updated.length} client configs`),
+          );
+        }
       } else if (updated.length) {
         toast(
           tr(
@@ -777,8 +843,17 @@ export function createPublicationController({
   }
 
   function reloadPublicationRecords() {
-    const saved = load(registryKey, registry.value);
-    if (JSON.stringify(saved) !== JSON.stringify(registry.value)) registry.value = saved;
+    const raw = readRawRegistry();
+    if (raw === null || raw === lastRegistryRaw) return;
+    try {
+      const saved = JSON.parse(raw);
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+        lastRegistryRaw = raw;
+        if (JSON.stringify(saved) !== JSON.stringify(registry.value)) registry.value = saved;
+      }
+    } catch {
+      // Ignore malformed external storage values
+    }
   }
 
   function backendPublicationKeys(records, base) {
@@ -912,7 +987,9 @@ export function createPublicationController({
     const backend = state.project.backend;
     const old = record.value;
     if (!hasActiveBackend(backend) || !old || old.stale) {
-      syncing.value = false;
+      if (!activeSync || !activeSync.isCurrent()) {
+        invalidateInFlightSync();
+      }
       return;
     }
     const currentKey = key.value;
@@ -926,6 +1003,7 @@ export function createPublicationController({
     const baseline = signature(configPayload({ client }).config);
     const knownVersion = !restoreSources && versions.value.has(currentKey) ? draftVersions.get(currentKey) : undefined;
     const isCurrent = () => latestSync === request && key.value === currentKey && record.value === old;
+    activeSync = { request, isCurrent };
     syncing.value = true;
     try {
       const rawDraft = await fetchDraft(
@@ -958,7 +1036,10 @@ export function createPublicationController({
       }
       throw err;
     } finally {
-      if (latestSync === request) syncing.value = false;
+      if (latestSync === request) {
+        activeSync = null;
+        syncing.value = false;
+      }
     }
   }
 
@@ -967,7 +1048,9 @@ export function createPublicationController({
     const backend = state.project.backend;
     const token = workspaceToken.value || savedSyncPublication.value?.managementToken;
     if (!hasActiveBackend(backend) || !validToken(token)) {
-      syncing.value = false;
+      if (!activeSync || !activeSync.isCurrent()) {
+        invalidateInFlightSync();
+      }
       return;
     }
     const wsKey = scopeBackendKey(backend);
@@ -990,6 +1073,7 @@ export function createPublicationController({
         knownVersions[client] = draftVersions.get(cvKey);
       }
     }
+    activeSync = { request, isCurrent };
     syncing.value = true;
     try {
       const workspace = await openWorkspace(token, backend, true, {
@@ -999,7 +1083,10 @@ export function createPublicationController({
       });
       if (!isCurrent()) return;
       if (!workspace) {
-        if (latestSync === request) syncing.value = false;
+        if (latestSync === request) {
+          activeSync = null;
+          syncing.value = false;
+        }
         if (record.value && !record.value.stale) {
           await syncPublication({ force, auto });
         }
@@ -1056,7 +1143,10 @@ export function createPublicationController({
       }
       throw err;
     } finally {
-      if (latestSync === request) syncing.value = false;
+      if (latestSync === request) {
+        activeSync = null;
+        syncing.value = false;
+      }
     }
   }
 
@@ -1116,9 +1206,29 @@ export function createPublicationController({
     const activeDraft = allDrafts.find(({ client }) => client === state.project.client) || allDrafts[0];
     switchClient(activeDraft.client, { deferSave: true });
     const sources = new Map();
+    const remotePayloads = new Map();
     const drafts = allDrafts.filter((item) => item !== activeDraft);
     drafts.push(activeDraft);
     for (const item of drafts) {
+      const omitRemoteSourceNodes = usesRemoteSubscriptions(item.client, item.config);
+      const rawCfg = toRaw(item.config);
+      const { nodes: rawConfigNodes, ...restConfig } = rawCfg;
+      remotePayloads.set(item.client, {
+        client: item.client,
+        config: {
+          ...clone(restConfig),
+          nodes: clone(rawConfigNodes || []),
+          nodeWarnings: [],
+        },
+        sources: (item.sources || [])
+          .filter((source) => source?.url)
+          .map(({ id, name, url, nodes }) => ({
+            id,
+            name,
+            url,
+            ...(!omitRemoteSourceNodes && nodes !== undefined && { nodes }),
+          })),
+      });
       const published = publishedSources(item);
       for (const source of published) {
         const previous = sources.get(source.id);
@@ -1159,13 +1269,12 @@ export function createPublicationController({
     state.manualNodesErrorsByClient = {};
     state.manualNodesWarningsByClient = {};
     state.compileResult = null;
-    state.committedPreview = undefined;
     state.previewDraft = state.previewVerified = "";
     state.previewEdited = false;
     const syncedNow = Date.now();
     for (const item of drafts) {
       const clientKey = versionKey(item.client, backend);
-      versions.value.set(clientKey, publicationVersion(configPayload({ client: item.client })));
+      versions.value.set(clientKey, publicationVersion(remotePayloads.get(item.client)));
       lastSyncedAt.set(clientKey, syncedNow);
       if (item.version !== undefined) draftVersions.set(clientKey, item.version);
     }
@@ -1179,6 +1288,8 @@ export function createPublicationController({
     verificationTimers.clear();
     pendingChallenges.clear();
     health.clear();
+    cachedBrowserToken = "";
+    cachedBrowserStorage = null;
     invalidateInFlightSync();
   }
 

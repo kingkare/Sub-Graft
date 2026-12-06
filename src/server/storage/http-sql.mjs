@@ -50,16 +50,19 @@ export function createOptimisticSqlDb({
         if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 15 * attempt));
         const prior = await revision();
         const writes = [];
+        const result = await run({
+          async all(sql, ...params) {
+            if (isRead(sql)) return all(sql, ...params);
+            writes.push([sql, params]);
+            return [];
+          },
+        });
+        if (!writes.length) {
+          if (await revision() !== prior) continue;
+          return result;
+        }
         try {
-          const result = await run({
-            async all(sql, ...params) {
-              if (isRead(sql)) return all(sql, ...params);
-              writes.push([sql, params]);
-              return [];
-            },
-          });
-          if (writes.length) await executeBatch([[guardRevision, [prior]], ...writes]);
-          else if (await revision() !== prior) continue;
+          await executeBatch([[guardRevision, [prior]], ...writes]);
           return result;
         } catch (error) {
           if (await revision() === prior) throw error;

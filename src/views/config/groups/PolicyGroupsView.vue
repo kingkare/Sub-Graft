@@ -11,6 +11,7 @@ import {
   singboxOutboundTypes,
   supportsRemoteSubscriptions,
 } from "@/shared/model.js";
+import { singboxDomainResolverTag } from "@/shared/compiler/shared.js";
 import { withAddRow } from "@/utils/format-label.js";
 import { resolverOptions as getResolverOptions } from "@/utils/singbox-options.js";
 import SectionHeader from "@/components/subgraft/SectionHeader.vue";
@@ -140,10 +141,11 @@ function customOutboundPreview(g) {
 function groupPreview(g) {
   if (isSingboxCustom(g)) return customOutboundPreview(g);
   if (isSingboxDirect(g)) {
+    const resolverTag = singboxDomainResolverTag(g.domainResolver);
     return (
       [
         g.detour ? `${t("detour", "Outbound")}: ${g.detour}` : "",
-        g.domainResolver ? `${t("dns", "DNS")}: ${g.domainResolver}` : "",
+        resolverTag ? `${t("dns", "DNS")}: ${resolverTag}` : "",
         g.bindInterface ? `${t("iface", "Interface")}: ${g.bindInterface}` : "",
         g.networkStrategy || "",
       ]

@@ -1,6 +1,7 @@
 import { getLocale, tx } from "../i18n.js";
 import {
   lines,
+  splitLines,
   fileTag,
   isEntryEnabled,
 } from "../model.js";
@@ -21,6 +22,7 @@ import {
   SINGBOX_SERVERLESS_DNS_TYPES,
   SINGBOX_SERVERLESS_OUTBOUND_TYPES,
   addArrayComment,
+  addExtensionComment,
   applySingboxDialerFields,
   customRules,
   deepMerge,
@@ -118,7 +120,7 @@ function buildSingboxDnsServer(s, { outboundRef, dnsRef }) {
     const mapped = parseHostsMap(s.predefined);
     if (mapped) o.predefined = mapped;
     const paths = lines(s.hostsPath);
-    if (paths.length) o.path = paths.length > 1 ? paths : s.hostsPath.trim();
+    if (paths.length) o.path = paths.length > 1 ? paths : paths[0];
     return o;
   }
   if (s.type === "dhcp" || s.type === "mdns") {
@@ -152,7 +154,7 @@ function buildSingboxDnsRule(r, { d, dnsRef, locale = getLocale() }) {
       : [...MANAGED_DNS_RULE_MATCH_KEYS, ...MANAGED_DNS_RULE_ACTION_KEYS],
   );
   if (r.type !== "native") {
-    const values = lines(r.values);
+    const values = r.type === "domain_regex" ? splitLines(r.values) : lines(r.values);
     if (r.type === "clash_mode") o.clash_mode = values[0];
     else if (r.type === "port") applySingboxPortMatch(o, values);
     else o[r.type] = values;
@@ -201,7 +203,8 @@ function buildSingboxRouteRule(r, { c, outboundRef, dnsRef, locale = getLocale()
       }
     } else if (r.type === "clash_mode") o.clash_mode = lines(r.values)[0];
     else if (r.type === "port") applySingboxPortMatch(o, lines(r.values));
-    else if (r.type !== "all") o[r.type] = lines(r.values);
+    else if (r.type !== "all")
+      o[r.type] = r.type === "domain_regex" ? splitLines(r.values) : lines(r.values);
   }
   const explicitAction = String(r.action || "").trim();
   const effectiveAction =
@@ -301,7 +304,8 @@ function buildSingboxOutbound(g, baseObj = {}, { c, outboundRef, dnsRef, locale 
         : MANAGED_OUTBOUND_KEYS;
   const protoBaseType = baseObj?.type || g.nativeType;
   const extras =
-    (!protoBaseType || protoBaseType === g.type) && g.values === undefined
+    (!protoBaseType || protoBaseType === g.type) &&
+    (Boolean(g.nativeObject) || g.values === undefined)
       ? omitKeys(baseObj, managedProtoKeys)
       : {};
   let obj = { ...extras, type: g.type, tag: g.name };
@@ -472,7 +476,7 @@ export function singboxConfig(
 
   const nativeOutbounds = (base.outbounds || [])
     .filter((o) => !SINGBOX_REMOVED_OUTBOUND_TYPES.has(o?.type))
-    .map((o) => structuredClone(o));
+    .map((o) => ({ ...o }));
   const allRawGroups = rawConfig?.groups || c.groups;
   const managedNativeTags = new Set(
     allRawGroups.map((g) => g.nativeTag || g.name).filter(Boolean),
@@ -723,23 +727,41 @@ export function singboxConfig(
 
   const nativeByTag = new Map(nativeOutbounds.map((o) => [o.tag, o]));
   const builtGroups = [];
+  const disabledEndpointBlocks = [];
+  const builtEndpoints = Array.isArray(base.endpoints)
+    ? base.endpoints
+        .filter((ep) => !managedNativeTags.has(ep?.tag))
+        .map((ep) => (ep && typeof ep === "object" ? { ...ep } : ep))
+    : [];
   for (const [idx, g] of allRawGroups.entries()) {
     if (omittedGroups.has(g.name)) continue;
     const active = rawConfig ? isEntryEnabled(rawConfig, "groups", g, idx) : true;
     const baseObj = g.nativeObject || nativeByTag.get(g.nativeTag || g.name) || {};
     if (active) {
-      builtGroups.push(buildSingboxOutbound(activeGroups.get(g.id || g.name), baseObj, ctx));
+      const built = buildSingboxOutbound(activeGroups.get(g.id || g.name), baseObj, ctx);
+      if (SINGBOX_ENDPOINT_TYPES.has(built?.type)) {
+        builtEndpoints.push(built);
+      } else {
+        builtGroups.push(built);
+      }
     } else if (comments) {
       let block;
+      let isEndpoint = SINGBOX_ENDPOINT_TYPES.has(g?.type);
       try {
-        block = JSON.stringify(buildSingboxOutbound(g, baseObj, ctx), null, 2);
+        const built = buildSingboxOutbound(g, baseObj, ctx);
+        isEndpoint = SINGBOX_ENDPOINT_TYPES.has(built?.type);
+        block = JSON.stringify(built, null, 2);
       } catch {
         const rawVal = String(g?.values || "").trim();
         block =
           rawVal ||
           JSON.stringify({ type: g?.type, tag: g?.name }, null, 2);
       }
-      addArrayComment(comments, "outbounds", builtGroups.length, block);
+      if (isEndpoint) {
+        disabledEndpointBlocks.push({ idx: builtEndpoints.length, block });
+      } else {
+        addArrayComment(comments, "outbounds", builtGroups.length, block);
+      }
     }
   }
   for (const original of nativeOutbounds) {
@@ -747,16 +769,13 @@ export function singboxConfig(
       continue;
     builtGroups.push(original);
   }
-  const builtEndpoints = Array.isArray(base.endpoints)
-    ? structuredClone(base.endpoints)
-    : [];
   const knownTags = new Set([
     ...builtGroups.map((o) => o.tag),
     ...builtEndpoints.map((ep) => ep?.tag).filter(Boolean),
   ]);
   for (const n of c.nodes) {
     const endpoint = isSingboxEndpointNode(n);
-    const { _native, _subId, _subIds, _singboxEndpoint, ...item } = structuredClone(n);
+    const { _native, _subId, _subIds, _singboxEndpoint, ...item } = n;
     item.tag = item.tag || item.name;
     if (!item.tag || knownTags.has(item.tag)) continue;
     if (endpoint || SINGBOX_ENDPOINT_TYPES.has(item.type)) {
@@ -773,6 +792,19 @@ export function singboxConfig(
   out.outbounds = builtGroups;
   if (builtEndpoints.length) {
     out.endpoints = builtEndpoints;
+    for (const { idx, block } of disabledEndpointBlocks) {
+      addArrayComment(comments, "endpoints", idx, block);
+    }
+  } else if (comments && disabledEndpointBlocks.length) {
+    const body = disabledEndpointBlocks
+      .map(({ block }) =>
+        block
+          .split(/\r?\n/)
+          .map((l) => "  " + l)
+          .join("\n"),
+      )
+      .join(",\n");
+    addExtensionComment(comments, "groups", '"endpoints": [\n' + body + "\n]");
   }
   if (Array.isArray(out.http_clients)) {
     const validTags = new Set([

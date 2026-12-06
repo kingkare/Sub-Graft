@@ -8,6 +8,7 @@ import {
   SINGBOX_ROUTE_ACTIONS,
   excludesSubscriptionNodes,
   lines,
+  splitLines,
   compatible,
   inferBehavior,
   ruleTypesFor,
@@ -590,16 +591,22 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
           locale,
         ),
       );
+    const hasFilter = Boolean(
+      String(g.filter || "").trim() || String(g.excludeFilter || "").trim(),
+    );
+    let selectedMembers = null;
+    let emptyFilterError = false;
     if (
       mode === "full" &&
       (client === "singbox" || client === "clash") &&
       validFilters &&
-      (String(g.filter || "").trim() || String(g.excludeFilter || "").trim())
+      hasFilter
     ) {
-      const selectedMembers = members(g, c, locale);
+      selectedMembers = members(g, c, locale);
       const hasProvider = client === "clash" &&
         (lines(g.use).length > 0 || groupSources(g, remoteSubscriptions).length > 0);
-      if (!selectedMembers.length && !hasProvider)
+      if (!selectedMembers.length && !hasProvider) {
+        emptyFilterError = true;
         addError(
           "groups",
           tx(
@@ -608,21 +615,52 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
             locale,
           ),
         );
-      else if (
-        client === "singbox" &&
-        g.type === "select" &&
-        g.defaultMember &&
-        g.defaultMember !== "REJECT" &&
-        !selectedMembers.includes(g.defaultMember)
-      )
-        addError(
-          "groups",
-          tx(
-            "策略组 " + g.name + " 的默认成员不在筛选结果中：" + g.defaultMember,
-            "Default member \"" + g.defaultMember + "\" of policy group \"" + g.name + "\" is not in the filtered results",
-            locale,
-          ),
-        );
+      }
+    }
+    if (
+      client === "singbox" &&
+      g.type === "select" &&
+      g.defaultMember &&
+      g.defaultMember !== "REJECT" &&
+      validFilters &&
+      !emptyFilterError
+    ) {
+      const checkMembers =
+        mode === "full"
+          ? (selectedMembers ?? members(g, c, locale))
+          : groupIncludedSubscriptions(g).length === 0
+            ? (g.members || [])
+            : null;
+      if (checkMembers) {
+        const directGroup =
+          c.groups.find(
+            (grp) =>
+              grp.type === "direct" &&
+              (grp.name === "DIRECT" ||
+                grp.name === "🟢 DIRECT" ||
+                grp.nativeTag === "DIRECT" ||
+                grp.nativeTag === "🟢 DIRECT"),
+          ) || c.groups.find((grp) => grp.type === "direct");
+        const directTag = directGroup?.name || "DIRECT";
+        const normalizeRef = (tag) => (tag === "DIRECT" ? directTag : tag);
+        const targetRef = normalizeRef(g.defaultMember);
+        if (!checkMembers.some((member) => normalizeRef(member) === targetRef)) {
+          addError(
+            "groups",
+            hasFilter
+              ? tx(
+                  "策略组 " + g.name + " 的默认成员不在筛选结果中：" + g.defaultMember,
+                  "Default member \"" + g.defaultMember + "\" of policy group \"" + g.name + "\" is not in the filtered results",
+                  locale,
+                )
+              : tx(
+                  "策略组 " + g.name + " 的默认成员不在可用成员中：" + g.defaultMember,
+                  "Default member \"" + g.defaultMember + "\" of policy group \"" + g.name + "\" is not in the available members",
+                  locale,
+                ),
+          );
+        }
+      }
     }
     for (const m of g.members || []) {
       if (client === "singbox" && m === "REJECT") {
@@ -776,40 +814,43 @@ function validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, 
       continue;
     }
     const allowNoMatcher = client === "singbox" && r.type === "all";
-    if (!allowNoMatcher && !["ruleset", "native"].includes(r.type) && !lines(r.values).length)
+    const ruleValues = r.type === "domain_regex" ? splitLines(r.values) : lines(r.values);
+    if (!allowNoMatcher && !["ruleset", "native"].includes(r.type) && !ruleValues.length)
       addError(
         "rules",
         tx("规则「" + r.name + "」缺少匹配值", "Rule \"" + r.name + "\" is missing match values", locale),
       );
-    for (const f of r.sources || []) {
-      if (!compatible(f, client))
-        addError(
-          "rules",
-          tx(
-            f.path + " 不适用于 " + CLIENTS[client].name,
-            f.path + " is not compatible with " + CLIENTS[client].name,
-            locale,
-          ),
-        );
-      try {
-        if (new URL(f.url).protocol !== "https:")
-          addError("rules", tx("规则集地址须使用 HTTPS", "Ruleset URL must use HTTPS", locale));
-      } catch {
-        addError("rules", tx("规则集 URL 无效", "Invalid ruleset URL", locale));
+    if (r.type === "ruleset") {
+      for (const f of r.sources || []) {
+        if (!compatible(f, client))
+          addError(
+            "rules",
+            tx(
+              f.path + " 不适用于 " + CLIENTS[client].name,
+              f.path + " is not compatible with " + CLIENTS[client].name,
+              locale,
+            ),
+          );
+        try {
+          if (new URL(f.url).protocol !== "https:")
+            addError("rules", tx("规则集地址须使用 HTTPS", "Ruleset URL must use HTTPS", locale));
+        } catch {
+          addError("rules", tx("规则集 URL 无效", "Invalid ruleset URL", locale));
+        }
+        if (
+          client === "clash" &&
+          String(f.ext || "").toLowerCase() === "mrs" &&
+          (f.behavior || inferBehavior(f.path)) === "classical"
+        )
+          addError(
+            "rules",
+            tx(
+              "MRS 必须指定 domain 或 ipcidr 类型：" + f.path,
+              "MRS ruleset must specify domain or ipcidr behavior: " + f.path,
+              locale,
+            ),
+          );
       }
-      if (
-        client === "clash" &&
-        String(f.ext || "").toLowerCase() === "mrs" &&
-        (f.behavior || inferBehavior(f.path)) === "classical"
-      )
-        addError(
-          "rules",
-          tx(
-            "MRS 必须指定 domain 或 ipcidr 类型：" + f.path,
-            "MRS ruleset must specify domain or ipcidr behavior: " + f.path,
-            locale,
-          ),
-        );
     }
     if (
       r.type === "port" &&
@@ -998,7 +1039,7 @@ function validateSingboxDnsAndRefs(c, outboundNameSet, addError, addWarning, loc
     if (r.type === "native") {
       if (!r.nativeRule)
         addError("dns", tx("DNS 原生规则缺少客户端规则对象", "Native DNS rule is missing the client rule object", locale));
-    } else if (!lines(r.values).length) {
+    } else if (!(r.type === "domain_regex" ? splitLines(r.values) : lines(r.values)).length) {
       addError("dns", tx("DNS 规则缺少匹配内容", "DNS rule is missing match criteria", locale));
     } else if (
       r.type === "port" &&
@@ -1097,7 +1138,7 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
   };
 
   if (!c.templateId)
-    addError("convert", tx("请先选择现成模板或创建自定义模板。", "Select a preset template or create a custom config first.", locale));
+    addError("subscriptions", tx("请先选择现成模板或创建自定义模板。", "Select a preset template or create a custom config first.", locale));
   if (
     mode === "full" &&
     client !== "xray" &&
@@ -1154,7 +1195,7 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
     (client !== "xray" && nodeNames.some((n) => rulePolicySet.has(n)))
   )
     addError(
-      "convert",
+      "subscriptions",
       tx("节点名称重复或与策略组冲突", "Duplicate node names or conflict with policy group names", locale),
     );
 
@@ -1224,7 +1265,7 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
         locale,
       ),
     );
-  for (const w of c.nodeWarnings || []) addWarning("convert", w);
+  for (const w of c.nodeWarnings || []) addWarning("subscriptions", w);
 
   const errorDetails = [...issueMap.values()];
   const warningDetails = [...warningMap.values()];
@@ -1317,15 +1358,15 @@ const PUBLISHED_TOP_KEYS = {
 const PUBLISHED_INI_SECTIONS = {
   quantumultx: new Set([
     "general", "dns", "policy", "server_local", "server_remote",
-    "filter_local", "filter_remote", "rewrite_local", "rewrite_remote", "mitm",
+    "filter_local", "filter_remote", "rewrite_local", "rewrite_remote", "http_backend", "mitm",
   ]),
   loon: new Set([
     "general", "proxy", "remote proxy", "remote filter", "proxy group",
-    "rule", "remote rule", "host", "rewrite", "mitm", "script", "plugin",
+    "rule", "remote rule", "host", "rewrite", "remote rewrite", "mitm", "script", "remote script", "plugin",
   ]),
   shadowrocket: new Set([
     "general", "proxy", "proxy group", "remote proxy", "rule", "remote rule",
-    "host", "url rewrite", "mitm", "module",
+    "host", "url rewrite", "mitm", "module", "script", "plugin",
   ]),
 };
 
@@ -1538,6 +1579,12 @@ export function validatePublishedArtifact(client, text, policy = {}) {
     if (typeof parsed["external-ui-url"] === "string" && parsed["external-ui-url"].trim()) {
       assertHttpUrl(parsed["external-ui-url"], remoteResLabel, policy, locale);
     }
+    if (typeof parsed["external-doh-server"] === "string") {
+      const dohServer = parsed["external-doh-server"].trim();
+      if (dohServer && URL_SCHEME_RE.test(dohServer)) {
+        assertHttpUrl(dohServer, remoteResLabel, policy, locale);
+      }
+    }
     if (
       parsed["geox-url"] &&
       typeof parsed["geox-url"] === "object" &&
@@ -1649,14 +1696,28 @@ export function validatePublishedArtifact(client, text, policy = {}) {
           const url = extractIniRemoteProxyUrl(rawLine);
           if (url) assertHttpUrl(url, remoteSubLabel, policy, locale);
         }
-      } else if (client === "quantumultx" && lower === "rewrite_remote") {
+      } else if (client === "shadowrocket" && lower === "general") {
+        for (const rawLine of list) {
+          const match = /^update-url\s*=\s*(.+)$/i.exec(rawLine.trim());
+          const url = match?.[1]?.trim();
+          if (url) {
+            assertHttpUrl(url, remoteResLabel, policy, locale);
+          }
+        }
+      } else if (
+        client === "quantumultx" &&
+        (lower === "rewrite_remote" || lower === "http_backend")
+      ) {
         for (const rawLine of list) {
           const url = rawLine.split(",")[0]?.trim();
           if (url && URL_SCHEME_RE.test(url)) {
             assertHttpUrl(url, remoteResLabel, policy, locale);
           }
         }
-      } else if (client === "loon" && lower === "script") {
+      } else if (
+        (client === "loon" && (lower === "script" || lower === "remote script")) ||
+        (client === "shadowrocket" && lower === "script")
+      ) {
         for (const rawLine of list) {
           const scriptPath = extractScriptPathUrl(rawLine);
           if (scriptPath && URL_SCHEME_RE.test(scriptPath)) {
@@ -1670,8 +1731,8 @@ export function validatePublishedArtifact(client, text, policy = {}) {
           }
         }
       } else if (
-        (client === "loon" && lower === "plugin") ||
-        (client === "shadowrocket" && lower === "module")
+        (client === "loon" && (lower === "plugin" || lower === "remote rewrite")) ||
+        (client === "shadowrocket" && (lower === "module" || lower === "plugin"))
       ) {
         for (const rawLine of list) {
           const url = extractIniRemoteProxyUrl(rawLine);

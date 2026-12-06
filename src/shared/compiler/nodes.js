@@ -90,10 +90,11 @@ export function parseNodes(text, client, locale = getLocale()) {
     const eq = s.indexOf("=");
     if (eq <= 0) throw Error(invalidFormatMsg);
     if (q) {
-      const m = s.match(
-        /^[a-zA-Z][a-zA-Z0-9_-]*\s*=\s*[^,]+,.*(?:^|,)\s*tag\s*=\s*([^,]+)/,
-      );
-      const name = m?.[1]?.trim();
+      const head = /^[a-zA-Z][a-zA-Z0-9_-]*\s*=\s*[^,\s][^,]*,/.exec(s);
+      const tagMatch = head
+        ? /(?:^|,)\s*tag\s*=\s*([^,]+)/.exec(s.slice(head[0].length))
+        : null;
+      const name = tagMatch?.[1]?.trim();
       if (!name) throw Error(tx("无法识别节点名称", "Unable to identify node name", locale));
       return { name, _native: s };
     }

@@ -1,3 +1,4 @@
+import YAML from "yaml";
 import { tx } from "../i18n.js";
 import {
   CLASH_LISTENER_TYPES, SUBSCRIPTION_ALL_ID, SUBSCRIPTION_MANUAL_ID,
@@ -5,7 +6,19 @@ import {
 } from "../model.js";
 import { FORBIDDEN_KEYS, groupIncludedSubscriptions, groupSources, parseDurationSeconds, ruleMap } from "../compiler/shared.js";
 import { clashExcludeFilter, clashSubscriptions } from "../compiler/clash.js";
-import { boolVal, csvStr, hostsStr, intVal, listStr, preserveOmittedGroups, syncGroupMembers } from "./helpers.js";
+import {
+  boolVal,
+  canonicalEqual,
+  clearEntryDisabled,
+  createEntryMatcher,
+  csvStr,
+  hostsStr,
+  intVal,
+  listStr,
+  preserveOmittedGroups,
+  syncGroupMembers,
+  syncTextLineEntries,
+} from "./helpers.js";
 
 const CLASH_SUPPORTED_RULE_TYPES = new Set(ruleTypesFor("clash").map(([type]) => type));
 const REVERSE_CLASH_RULE_MAP = Object.fromEntries(
@@ -240,11 +253,17 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
       d.fakeIpTtl = intVal(dns["fake-ip-ttl"], "");
       d.fakeFilterMode = dns["fake-ip-filter-mode"] ? String(dns["fake-ip-filter-mode"]) : "blacklist";
       if ("fake-ip-filter" in dns) d.fakeFilter = listStr(dns["fake-ip-filter"]);
-      if ("nameserver" in dns) d.nameservers = listStr(dns.nameserver);
-      if ("default-nameserver" in dns) d.defaultNameservers = listStr(dns["default-nameserver"]);
-      if ("proxy-server-nameserver" in dns) d.proxyNameservers = listStr(dns["proxy-server-nameserver"]);
-      d.directNameservers = listStr(dns["direct-nameserver"]);
-      d.fallback = listStr(dns.fallback);
+      if ("nameserver" in dns) {
+        d.nameservers = syncTextLineEntries(c, "dns.textServers:dns.nameservers", d.nameservers, listStr(dns.nameserver));
+      }
+      if ("default-nameserver" in dns) {
+        d.defaultNameservers = syncTextLineEntries(c, "dns.textServers:dns.defaultNameservers", d.defaultNameservers, listStr(dns["default-nameserver"]));
+      }
+      if ("proxy-server-nameserver" in dns) {
+        d.proxyNameservers = syncTextLineEntries(c, "dns.textServers:dns.proxyNameservers", d.proxyNameservers, listStr(dns["proxy-server-nameserver"]));
+      }
+      d.directNameservers = syncTextLineEntries(c, "dns.textServers:dns.directNameservers", d.directNameservers, listStr(dns["direct-nameserver"]));
+      d.fallback = syncTextLineEntries(c, "dns.textServers:dns.fallback", d.fallback, listStr(dns.fallback));
       const ff = dns["fallback-filter"];
       if (ff && typeof ff === "object") {
         d.fallbackGeoip = ff.geoip !== false;
@@ -259,15 +278,22 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
         d.fallbackIpcidr = "";
         d.fallbackDomain = "";
       }
+      const policyMatcher = createEntryMatcher(c, "dns.policies", d.policies || []);
       if (dns["nameserver-policy"] && typeof dns["nameserver-policy"] === "object") {
-        const existing = d.policies || [];
-        d.policies = Object.entries(dns["nameserver-policy"]).map(([dom, srv], idx) => ({
-          id: existing[idx]?.id || uid(),
-          domains: dom,
-          servers: listStr(srv),
-        }));
+        const nextPolicies = Object.entries(dns["nameserver-policy"]).map(([dom, srv], idx) => {
+          const matched = policyMatcher.take((p) => p.domains === dom) || policyMatcher.takeActiveAt(idx);
+          return policyMatcher.track(
+            {
+              id: matched?.item?.id || uid(),
+              domains: dom,
+              servers: listStr(srv),
+            },
+            matched,
+          );
+        });
+        d.policies = policyMatcher.preserveDisabled(nextPolicies);
       } else {
-        d.policies = [];
+        d.policies = policyMatcher.preserveDisabled([]);
       }
     }
     if ("hosts" in parsed) d.hosts = hostsStr(parsed.hosts);
@@ -279,6 +305,7 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
     if ("bind-address" in parsed) i.listen = String(parsed["bind-address"] || "*");
     if ("mixed-port" in parsed) {
       i.mixed = true;
+      clearEntryDisabled(c, "inbound.entries", "mixed");
       i.port = intVal(parsed["mixed-port"], i.port);
     } else {
       i.mixed = false;
@@ -306,6 +333,7 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
     }
     const tun = parsed.tun;
     i.tun = Boolean(tun?.enable);
+    if (i.tun) clearEntryDisabled(c, "inbound.entries", "tun");
     if (tun && typeof tun === "object") {
       i.device = tun.device ? String(tun.device) : "";
       if (tun.mtu !== undefined) i.mtu = intVal(tun.mtu, 1500);
@@ -325,42 +353,82 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
     }
     if (Array.isArray(parsed.listeners)) {
       const supported = new Set(CLASH_LISTENER_TYPES.map(([t]) => t));
-      const prev = c.listeners || [];
-      c.listeners = parsed.listeners.map((item, idx) => {
-        const match = prev.find((x) => x.name && x.name === item.name);
-        if (!item || typeof item !== "object" || !supported.has(item.type)) {
-          return {
-            ...newClashListener("custom", idx + 1),
-            id: match?.id || uid(),
-            name: item?.name || tx("自定义监听", "Custom Listener"),
-            values: JSON.stringify(item, null, 2),
-          };
+      const isManagedListener = (item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item) || !supported.has(item.type)) {
+          return false;
+        }
+        const allowed = new Set(["name", "type", "port", "listen", "proxy", "rule"]);
+        if (["mixed", "socks", "http"].includes(item.type)) allowed.add("users");
+        if (["mixed", "socks", "tproxy"].includes(item.type)) allowed.add("udp");
+        if (item.type === "tunnel") {
+          allowed.add("target");
+          allowed.add("network");
+        }
+        if (Object.keys(item).some((k) => item[k] !== undefined && !allowed.has(k))) return false;
+        if (item.users !== undefined) {
+          if (!Array.isArray(item.users) || item.users.length > 1) return false;
+          const u = item.users[0];
+          if (u && (!u.username || !u.password || Object.keys(u).some((k) => k !== "username" && k !== "password"))) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const listenerMatcher = createEntryMatcher(c, "listeners", c.listeners || []);
+      const matchesCustomListener = (prevItem, rawItem) => {
+        if (prevItem?.type !== "custom" || !prevItem.values) return false;
+        try {
+          return canonicalEqual(YAML.parse(prevItem.values), rawItem);
+        } catch {
+          return false;
+        }
+      };
+      const nextListeners = parsed.listeners.map((item, idx) => {
+        const matched = listenerMatcher.take(
+          (x) => (x.name && x.name === item?.name) || matchesCustomListener(x, item),
+        );
+        const match = matched?.item;
+        if (!isManagedListener(item)) {
+          return listenerMatcher.track(
+            {
+              ...newClashListener("custom", idx + 1),
+              id: match?.id || uid(),
+              enabled: true,
+              name: item?.name || tx("自定义监听", "Custom Listener"),
+              values: YAML.stringify(item, { lineWidth: 0 }).trimEnd(),
+            },
+            matched,
+          );
         }
         const auth = Array.isArray(item.users) && item.users[0] ? item.users[0] : null;
-        return {
-          ...newClashListener(item.type, idx + 1),
-          id: match?.id || uid(),
-          enabled: true,
-          name: String(item.name || item.type + "-" + (idx + 1)),
-          listen: item.listen ? String(item.listen) : "",
-          port: intVal(item.port, 7890),
-          udp: ["mixed", "socks", "tproxy"].includes(item.type)
-            ? boolVal(item.udp, false)
-            : item.udp !== false,
-          proxy: item.proxy ? String(item.proxy) : "",
-          rule: item.rule ? String(item.rule) : "",
-          target: item.target ? String(item.target) : "",
-          network: Array.isArray(item.network)
-            ? item.network.join(",")
-            : item.network
-              ? String(item.network)
-              : "tcp,udp",
-          username: auth?.username || "",
-          password: auth?.password || "",
-        };
+        return listenerMatcher.track(
+          {
+            ...newClashListener(item.type, idx + 1),
+            id: match?.id || uid(),
+            enabled: true,
+            name: String(item.name || item.type + "-" + (idx + 1)),
+            listen: item.listen ? String(item.listen) : "",
+            port: intVal(item.port, 7890),
+            udp: ["mixed", "socks", "tproxy"].includes(item.type)
+              ? boolVal(item.udp, false)
+              : item.udp !== false,
+            proxy: item.proxy ? String(item.proxy) : "",
+            rule: item.rule ? String(item.rule) : "",
+            target: item.target ? String(item.target) : "",
+            network: Array.isArray(item.network)
+              ? item.network.join(",")
+              : item.network
+                ? String(item.network)
+                : "tcp,udp",
+            username: auth?.username || "",
+            password: auth?.password || "",
+          },
+          matched,
+        );
       });
+      c.listeners = listenerMatcher.preserveDisabled(nextListeners);
     } else if (!("listeners" in parsed)) {
-      c.listeners = [];
+      c.listeners = createEntryMatcher(c, "listeners", c.listeners || []).preserveDisabled([]);
     }
     return;
   }
@@ -389,6 +457,7 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
 
   if (section === "groups" && Array.isArray(parsed["proxy-groups"])) {
     const prev = c.groups || [];
+    const groupMatcher = createEntryMatcher(c, "groups", prev);
     const remote = clashSubscriptions(subscriptions, prev, c.remoteProviders);
     syncClashRemoteProviders(parsed["proxy-providers"], remote, c);
     const byTag = new Map(remote.map(({ tag, id }) => [tag, id]));
@@ -400,7 +469,8 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
       ...extraNodeNames,
     ]);
     const mapped = parsed["proxy-groups"].map((grp) => {
-      const existing = prev.find((x) => x.name === grp.name);
+      const matched = groupMatcher.take((x) => x.name === grp.name);
+      const existing = matched?.item;
       const proxies = Array.isArray(grp.proxies) ? grp.proxies.map(String) : [];
       const providerNames = lines(listStr(grp.use));
       const use = providerNames.filter((tag) => !byTag.has(tag)).join("\n");
@@ -436,32 +506,37 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
           // A malformed draft has no compiled exclusion to restore.
         }
       }
-      return {
-        id: existing?.id || uid(),
-        name: String(grp.name || ""),
-        type: String(grp.type || "select"),
-        ...synced,
-        ...(existing?.omitWhenEmpty ? { omitWhenEmpty: true } : {}),
-        ...(existing?.requireMembers ? { requireMembers: true } : {}),
-        url: grp.url ? String(grp.url) : existing?.url || "https://www.gstatic.com/generate_204",
-        interval: parseDurationSeconds(grp.interval) ?? (existing?.interval || 300),
-        tolerance: intVal(grp.tolerance, ""),
-        timeout: intVal(grp.timeout, ""),
-        strategy: grp.strategy
-          ? String(grp.strategy)
-          : grp.type === "load-balance"
-            ? ""
-            : existing?.strategy || "",
-        filter: String(grp.filter ?? (preserveLocalFilters ? existing?.filter || "" : "")),
-        excludeFilter,
-        use,
-        icon: grp.icon ? String(grp.icon) : "",
-        lazy: grp.lazy !== false,
-        hidden: boolVal(grp.hidden, false),
-        disableUdp: boolVal(grp["disable-udp"], false),
-      };
+      return groupMatcher.track(
+        {
+          id: existing?.id || uid(),
+          name: String(grp.name || ""),
+          type: String(grp.type || "select"),
+          ...synced,
+          ...(existing?.omitWhenEmpty ? { omitWhenEmpty: true } : {}),
+          ...(existing?.requireMembers ? { requireMembers: true } : {}),
+          url: grp.url ? String(grp.url) : existing?.url || "https://www.gstatic.com/generate_204",
+          interval: parseDurationSeconds(grp.interval) ?? (existing?.interval || 300),
+          tolerance: intVal(grp.tolerance, ""),
+          timeout: intVal(grp.timeout, ""),
+          strategy: grp.strategy
+            ? String(grp.strategy)
+            : grp.type === "load-balance"
+              ? ""
+              : existing?.strategy || "",
+          filter: String(grp.filter ?? (preserveLocalFilters ? existing?.filter || "" : "")),
+          excludeFilter,
+          use,
+          icon: grp.icon ? String(grp.icon) : "",
+          lazy: grp.lazy !== false,
+          hidden: boolVal(grp.hidden, false),
+          disableUdp: boolVal(grp["disable-udp"], false),
+        },
+        matched,
+      );
     });
-    c.groups = preserveOmittedGroups(prev, mapped, options.baselineGroupNames);
+    c.groups = groupMatcher.preserveDisabled(
+      preserveOmittedGroups(prev, mapped, options.baselineGroupNames, c),
+    );
     return;
   }
 
@@ -487,11 +562,8 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
       }
     }
 
-    const unusedExisting = [...(c.rules || [])];
-    const takeExisting = (predicate) => {
-      const idx = unusedExisting.findIndex(predicate);
-      return idx >= 0 ? unusedExisting.splice(idx, 1)[0] : null;
-    };
+    const ruleMatcher = createEntryMatcher(c, "rules", c.rules || []);
+    const takeExisting = (predicate) => ruleMatcher.take(predicate);
 
     const nextRules = [];
     for (const rawRule of parsed.rules) {
@@ -504,26 +576,32 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
         if (target) c.final = target;
         continue;
       }
-      const ruleSetMatch = /^RULE-SET,([^,]+),([^,]+)(,no-resolve)?$/i.exec(trimmed);
+      const ruleSetMatch = /^RULE-SET\s*,\s*([^,]+?)\s*,\s*([^,]+?)(?:\s*,\s*(no-resolve))?$/i.exec(trimmed);
       if (ruleSetMatch && providersByTag.has(ruleSetMatch[1].trim())) {
         const tag = ruleSetMatch[1].trim();
         const policy = ruleSetMatch[2].trim();
         const noResolve = Boolean(ruleSetMatch[3]);
-        const matched = takeExisting(
+        const matchedEntry = takeExisting(
           (r) =>
             r.type === "ruleset" &&
             (r.sources || []).length === 1 &&
             fileTag(r.sources[0]) === tag,
         );
-        nextRules.push({
-          ...newRule(),
-          id: matched?.id || uid(),
-          type: "ruleset",
-          name: matched?.name || tag,
-          policy,
-          sources: [providersByTag.get(tag)],
-          ...(noResolve ? { noResolve: true } : {}),
-        });
+        const matched = matchedEntry?.item;
+        nextRules.push(
+          ruleMatcher.track(
+            {
+              ...newRule(),
+              id: matched?.id || uid(),
+              type: "ruleset",
+              name: matched?.name || tag,
+              policy,
+              sources: [providersByTag.get(tag)],
+              ...(noResolve ? { noResolve: true } : {}),
+            },
+            matchedEntry,
+          ),
+        );
         continue;
       }
       const parts = trimmed.split(",").map((part) => part.trim());
@@ -532,15 +610,21 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
         const type = REVERSE_CLASH_RULE_MAP[kind];
         const values = parts[1];
         const policy = parts[2];
-        const matched = takeExisting((r) => r.type === type && r.values === values);
-        nextRules.push({
-          ...newRule(),
-          id: matched?.id || uid(),
-          type,
-          name: matched?.name || "",
-          values,
-          policy,
-        });
+        const matchedEntry = takeExisting((r) => r.type === type && r.values === values);
+        const matched = matchedEntry?.item;
+        nextRules.push(
+          ruleMatcher.track(
+            {
+              ...newRule(),
+              id: matched?.id || uid(),
+              type,
+              name: matched?.name || "",
+              values,
+              policy,
+            },
+            matchedEntry,
+          ),
+        );
         continue;
       }
       if (
@@ -550,47 +634,65 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
         const values = parts[1];
         const policy = parts[2];
         const hasNoResolve = parts.length === 4;
-        const matched = takeExisting((r) => r.type === "ip_cidr" && r.values === values);
-        nextRules.push({
-          ...newRule(),
-          id: matched?.id || uid(),
-          type: "ip_cidr",
-          name: matched?.name || "",
-          values,
-          policy,
-          ...(hasNoResolve ? {} : { noResolve: false }),
-        });
+        const matchedEntry = takeExisting((r) => r.type === "ip_cidr" && r.values === values);
+        const matched = matchedEntry?.item;
+        nextRules.push(
+          ruleMatcher.track(
+            {
+              ...newRule(),
+              id: matched?.id || uid(),
+              type: "ip_cidr",
+              name: matched?.name || "",
+              values,
+              policy,
+              ...(hasNoResolve ? {} : { noResolve: false }),
+            },
+            matchedEntry,
+          ),
+        );
         continue;
       }
       if (kind === "GEOIP" && parts.length === 4 && parts[3].toLowerCase() === "no-resolve") {
         const values = parts[1];
         const policy = parts[2];
-        const matched = takeExisting((r) => r.type === "geoip" && r.values === values);
-        nextRules.push({
-          ...newRule(),
-          id: matched?.id || uid(),
-          type: "geoip",
-          name: matched?.name || "",
-          values,
-          policy,
-          noResolve: true,
-        });
+        const matchedEntry = takeExisting((r) => r.type === "geoip" && r.values === values);
+        const matched = matchedEntry?.item;
+        nextRules.push(
+          ruleMatcher.track(
+            {
+              ...newRule(),
+              id: matched?.id || uid(),
+              type: "geoip",
+              name: matched?.name || "",
+              values,
+              policy,
+              noResolve: true,
+            },
+            matchedEntry,
+          ),
+        );
         continue;
       }
-      const matched = takeExisting((r) => r.type === "custom" && String(r.values || "").trim() === trimmed);
-      nextRules.push({
-        ...newRule(),
-        id: matched?.id || uid(),
-        type: "custom",
-        name: matched?.name || parts[0] || tx("自定义规则", "Custom Rule"),
-        values: trimmed,
-        policy: matched?.policy || "PROXY",
-      });
+      const matchedEntry = takeExisting((r) => r.type === "custom" && String(r.values || "").trim() === trimmed);
+      const matched = matchedEntry?.item;
+      nextRules.push(
+        ruleMatcher.track(
+          {
+            ...newRule(),
+            id: matched?.id || uid(),
+            type: "custom",
+            name: matched?.name || parts[0] || tx("自定义规则", "Custom Rule"),
+            values: trimmed,
+            policy: matched?.policy || "PROXY",
+          },
+          matchedEntry,
+        ),
+      );
     }
-    c.rules = nextRules;
+    c.rules = ruleMatcher.preserveDisabled(nextRules);
 
     if (parsedProviders && typeof parsedProviders === "object" && !Array.isArray(parsedProviders)) {
-      const dnsProviderTags = new Set(
+      const extraProviderTags = new Set(
         [
           ...lines(c.dns?.fakeFilter),
           ...(c.dns?.policies || []).flatMap((pol) => lines(pol.domains)),
@@ -604,11 +706,21 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
               .filter(Boolean),
           ),
       );
-      const dnsRuleProviders = [...dnsProviderTags]
+      const rulesetTags = new Set(
+        nextRules.flatMap((r) => (r.type === "ruleset" ? (r.sources || []).map(fileTag) : [])),
+      );
+      for (const r of nextRules) {
+        if (r.type !== "custom" || typeof r.values !== "string") continue;
+        for (const m of r.values.matchAll(/\bRULE-SET\s*,\s*([^,)\s]+)/gi)) {
+          const tag = m[1].trim();
+          if (tag && !rulesetTags.has(tag)) extraProviderTags.add(tag);
+        }
+      }
+      const extraRuleProviders = [...extraProviderTags]
         .filter((tag) => providersByTag.has(tag))
         .map((tag) => providersByTag.get(tag));
-      if (dnsRuleProviders.length) {
-        c.nativeBase = { ...(c.nativeBase || {}), ruleProviders: dnsRuleProviders };
+      if (extraRuleProviders.length) {
+        c.nativeBase = { ...(c.nativeBase || {}), ruleProviders: extraRuleProviders };
       } else if (c.nativeBase?.ruleProviders) {
         delete c.nativeBase.ruleProviders;
       }

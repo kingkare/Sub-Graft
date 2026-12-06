@@ -38,6 +38,7 @@
   --segment-active-ink: #0f172a;
 
   --glass-bg: rgb(255 255 255 / 0.86);
+  --mobile-header-bg: rgb(243 246 251 / 0.84);
   --glass-border: rgb(15 23 42 / 0.08);
   --glass-pill: #ffffff;
   --frame-border: rgb(255 255 255 / 0.88);
@@ -116,6 +117,7 @@
   --segment-active-ink: #f8fafc;
 
   --glass-bg: rgb(24 33 48 / 0.88);
+  --mobile-header-bg: rgb(18 26 39 / 0.84);
   --glass-border: rgb(255 255 255 / 0.1);
   --glass-pill: #283a58;
   --frame-border: rgb(255 255 255 / 0.08);

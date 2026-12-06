@@ -188,3 +188,50 @@ test('Turnstile verifyChallenge ignores wildcard SUBGRAFT_ALLOWED_ORIGINS=* and 
     await close(app);
   }
 });
+
+test('batched quota checks execute chargeApi and authorizeManagement in a single transaction while keeping invalid attempt accounting', async () => {
+  const { openDatabase } = await import('../../src/server/storage/database.mjs');
+  const rawDb = await openDatabase({ driver: 'sqlite', sqlitePath: ':memory:' });
+  let txCount = 0;
+  const countedDb = {
+    all: (...args) => rawDb.all(...args),
+    transaction: (run) => {
+      txCount++;
+      return rawDb.transaction(run);
+    },
+    close: () => rawDb.close(),
+  };
+  const app = createServer({
+    sqlitePath: ':memory:',
+    openDatabase: async () => countedDb,
+    protection: protect({ SUBGRAFT_MANAGEMENT_PER_IP_MINUTE: '3' }),
+  });
+  const url = await listen(app);
+  try {
+    const body = { client: 'clash', config: createPreset('clash', 'simple') };
+    const pub = await (await post(url + '/api/publish', body)).json();
+
+    // Normal API charge (global + ip) runs in 1 transaction
+    txCount = 0;
+    const parsed = await post(url + '/api/parse-nodes', { client: 'clash', text: good().text });
+    assert.equal(parsed.status, 200);
+    assert.equal(txCount, 1);
+
+    // Valid management status check (global + ip + manage-ip + lookup + manage-pub) runs in 1 transaction
+    txCount = 0;
+    const statusOk = await post(url + '/api/publish/status', { readToken: pub.readToken }, pub.managementToken);
+    assert.equal(statusOk.status, 200);
+    assert.equal(txCount, 1);
+
+    // Invalid management attempts run in 1 transaction and still commit manage-ip
+    txCount = 0;
+    assert.equal((await post(url + '/api/publish/status', {}, 'invalid')).status, 404);
+    assert.equal(txCount, 1);
+    assert.equal((await post(url + '/api/publish/status', {}, 'invalid')).status, 404);
+
+    // 4th management request in the same minute hits manage-ip limit (3/min)
+    assert.equal((await post(url + '/api/publish/status', {}, pub.managementToken)).status, 429);
+  } finally {
+    await close(app);
+  }
+});

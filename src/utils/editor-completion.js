@@ -82,8 +82,12 @@ function parseJsonScalarToken(token) {
   }
 }
 
-function isInsideJsonString(text, position) {
-  const lineStart = position ? text.lastIndexOf("\n", position - 1) + 1 : 0;
+function lineEndAt(text, position) {
+  const nl = text.indexOf("\n", position);
+  return nl < 0 ? text.length : nl;
+}
+
+function isInsideJsonString(text, position, lineStart) {
   let inStr = false;
   for (let i = lineStart; i < position; i++) {
     const ch = text[i];
@@ -106,10 +110,104 @@ function isInsideJsonString(text, position) {
   return inStr;
 }
 
-// Single-pass bounded JSONC scanner: checks comment state at `position`,
-// captures the parser frame at `start`, skips sibling subtrees after capture,
-// and exits early once targetFrame's enclosing object closes.
+// Fast character-level prescan of 0..start: checks comments covering `position`
+// and records O(1) skip spans for closed sibling subtrees of each still-open ancestor.
+function prescanJsonBeforeStart(text, start, position) {
+  const len = text.length;
+  const openStack = [];
+  let rootSkips = null;
+  let i = 0;
+
+  while (i < start) {
+    const ch = text.charCodeAt(i);
+    if (ch === 34) {
+      // String literal: matches /"(?:[^"\\\r\n]|\\.)*"?/
+      i++;
+      while (i < len) {
+        const c = text.charCodeAt(i);
+        if (c === 10 || c === 13) break;
+        if (c === 92) {
+          if (
+            i + 1 < len &&
+            text.charCodeAt(i + 1) !== 10 &&
+            text.charCodeAt(i + 1) !== 13
+          ) {
+            i += 2;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        i++;
+        if (c === 34) break;
+      }
+      continue;
+    }
+    if (ch === 47 && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 47) {
+        const tokStart = i;
+        i += 2;
+        while (i < len) {
+          const c = text.charCodeAt(i);
+          if (c === 10 || c === 13) break;
+          i++;
+        }
+        if (tokStart < position && position <= i) {
+          return { insideComment: true, openStack, rootSkips };
+        }
+        continue;
+      }
+      if (next === 42) {
+        const tokStart = i;
+        const close = text.indexOf("*/", i + 2);
+        const tokEnd = close < 0 ? len : close + 2;
+        if (
+          tokStart < position &&
+          (position < tokEnd || (position === tokEnd && close < 0))
+        ) {
+          return { insideComment: true, openStack, rootSkips };
+        }
+        i = tokEnd;
+        continue;
+      }
+    }
+    if (ch === 123 || ch === 91) {
+      openStack.push({ pos: i, isArray: ch === 91, skips: null });
+    } else if (ch === 125 || ch === 93) {
+      const top = openStack.length ? openStack[openStack.length - 1] : null;
+      if (top && top.isArray === (ch === 93)) {
+        openStack.pop();
+        const parent = openStack.length
+          ? openStack[openStack.length - 1]
+          : null;
+        if (parent) {
+          if (!parent.skips) parent.skips = new Map();
+          parent.skips.set(top.pos, i);
+        } else {
+          if (!rootSkips) rootSkips = new Map();
+          rootSkips.set(top.pos, i);
+        }
+      }
+    }
+    i++;
+  }
+
+  return { insideComment: false, openStack, rootSkips };
+}
+
+// Bounded JSONC scanner: skips closed sibling subtrees before `start` in O(1),
+// checks comment state at `position`, captures the parser frame at `start`,
+// skips sibling subtrees after capture, and exits early once targetFrame closes.
 function scanJsonAt(text, start, position) {
+  const { insideComment, openStack, rootSkips } = prescanJsonBeforeStart(
+    text,
+    start,
+    position,
+  );
+  if (insideComment) {
+    return { insideComment: true, frame: undefined, data: undefined };
+  }
   const stack = [];
   let data;
   let captured = false;
@@ -146,7 +244,9 @@ function scanJsonAt(text, start, position) {
     return [...frame.path, key];
   };
 
-  for (const match of text.matchAll(tokenPattern)) {
+  const re = new RegExp(tokenPattern.source, "g");
+  let match;
+  while ((match = re.exec(text)) !== null) {
     const token = match[0];
     const tokStart = match.index;
     const tokEnd = tokStart + token.length;
@@ -197,7 +297,20 @@ function scanJsonAt(text, start, position) {
 
     const frame = stack.at(-1);
     if (token === "{" || token === "[") {
+      if (!captured) {
+        const activeSkips = frame ? frame.skips : rootSkips;
+        const skipEnd = activeSkips?.get(tokStart);
+        if (skipEnd !== undefined) {
+          add(token === "{" ? Object.create(null) : []);
+          re.lastIndex = skipEnd + 1;
+          continue;
+        }
+      }
       const value = token === "{" ? Object.create(null) : [];
+      const nextAncestor =
+        !captured && openStack[stack.length]?.pos === tokStart
+          ? openStack[stack.length]
+          : null;
       const path = add(value);
       if (captured && stack.length >= stopDepth) {
         skipDepth = 1;
@@ -206,6 +319,7 @@ function scanJsonAt(text, start, position) {
           data: value,
           path,
           state: token === "{" ? "key" : "value",
+          skips: nextAncestor?.skips || null,
         });
       }
     } else if (token === "}" || token === "]") {
@@ -255,10 +369,12 @@ function jsonRoot(client, scope, section, data) {
 }
 
 function jsonCompletion(text, position, { client, scope, section }) {
-  const inQuotes = isInsideJsonString(text, position);
+  const lineStart = position ? text.lastIndexOf("\n", position - 1) + 1 : 0;
+  const lineEnd = lineEndAt(text, position);
+  const inQuotes = isInsideJsonString(text, position, lineStart);
   const partial = matches(
     inQuotes ? /"[\w$./+,-]*$/ : /[\w$./+-]*$/,
-    text.slice(0, position),
+    text.slice(lineStart, position),
   );
   const start = position - partial.length,
     prefix = partial.replace(/^"/, "");
@@ -266,9 +382,10 @@ function jsonCompletion(text, position, { client, scope, section }) {
   if (insideComment || !frame || !["key", "value"].includes(frame.state))
     return null;
   const isKey = frame.state === "key";
+  const lineAfter = text.slice(position, lineEnd);
   const tail = isKey
-    ? matches(/^[\w$./+-]*"?[ \t]*(?::[ \t]*)?/, text.slice(position))
-    : matches(inQuotes ? /^[\w$./+,-]*"?/ : /^[\w$./+-]*"?/, text.slice(position));
+    ? matches(/^[\w$./+-]*"?[ \t]*(?::[ \t]*)?/, lineAfter)
+    : matches(inQuotes ? /^[\w$./+,-]*"?/ : /^[\w$./+-]*"?/, lineAfter);
   const root = jsonRoot(client, scope, section, data);
   const path = isKey
     ? frame.path
@@ -579,10 +696,11 @@ function yamlCompletion(
     ? null
     : /^([ \t]*(?:-[ \t]+)?[\w$.-]+:[ \t]*)(["']?[\w./-]*)$/.exec(before);
   const match = keyMatch || valueMatch;
-  if (!match || /^[ \t]*#/.test(text.slice(lineStart))) return null;
+  const lineEnd = lineEndAt(text, position);
+  if (!match || /^[ \t]*#/.test(text.slice(lineStart, lineEnd))) return null;
   const [, lead, partial] = match;
   const start = lineStart + lead.length;
-  const tailText = text.slice(position);
+  const tailText = text.slice(position, lineEnd);
   const rule = scope === "rule";
   const tail = matches(
     rule
@@ -681,6 +799,17 @@ function confRowOptions(shape, name) {
         : {};
 }
 
+function findPrecedingIniSection(text, lineStart) {
+  let end = lineStart - 1;
+  while (end >= 0) {
+    const prevStart = end > 0 ? text.lastIndexOf("\n", end - 1) + 1 : 0;
+    const m = /^\s*\[([^\]\r\n]+)\]\s*$/.exec(text.slice(prevStart, end));
+    if (m) return m[1].trim();
+    end = prevStart - 1;
+  }
+  return "";
+}
+
 function confCompletion(
   text,
   position,
@@ -688,24 +817,23 @@ function confCompletion(
   lineStart,
   before,
 ) {
-  if (/^[ \t]*(?:#|;|\/\/)/.test(text.slice(lineStart))) return null;
+  const lineEnd = lineEndAt(text, position);
+  if (/^[ \t]*(?:#|;|\/\/)/.test(text.slice(lineStart, lineEnd))) return null;
+  const after = text.slice(position, lineEnd);
   const schema = editorRootSchema(client, scope, section);
   const heading = /^[ \t]*\[([\w -]*)$/.exec(before);
   if (heading) {
     const fields = Object.keys(schema.properties || {});
     return {
       start: position - heading[1].length,
-      end: position + matches(/^[\w -]*\]?/, text.slice(position)).length,
+      end: position + matches(/^[\w -]*\]?/, after).length,
       prefix: heading[1],
       fields,
       kinds: Object.fromEntries(fields.map((name) => [name, "section"])),
       insert: (name) => name + "]",
     };
   }
-  const title =
-    [...text.slice(0, lineStart).matchAll(/^\s*\[([^\]\r\n]+)\]\s*$/gm)]
-      .at(-1)?.[1]
-      .trim() || "";
+  const title = findPrecedingIniSection(text, lineStart);
   const name = iniSectionName(client, title);
   const shape = schema?.properties?.[name];
   const isRule =
@@ -719,7 +847,7 @@ function confCompletion(
     if (vals.length) {
       return {
         start: position - optionVal[2].length,
-        end: position + matches(/^[\w.-]*/, text.slice(position)).length,
+        end: position + matches(/^[\w.-]*/, after).length,
         prefix: optionVal[2],
         fields: vals,
         kinds: Object.fromEntries(vals.map((v) => [v, "val"])),
@@ -741,7 +869,7 @@ function confCompletion(
     if (options.length || shape?.ini === "directives") {
       return {
         start: position - prefix.length,
-        end: position + matches(/^[\w.-]*/, text.slice(position)).length,
+        end: position + matches(/^[\w.-]*/, after).length,
         prefix,
         fields: options,
         kinds: Object.fromEntries(options.map((v) => [v, "val"])),
@@ -755,8 +883,7 @@ function confCompletion(
     const options = confRowOptions(shape, name);
     return {
       start: position - prefix.length,
-      end:
-        position + matches(/^[\w-]*[ \t]*(?:=[ \t]*)?/, text.slice(position)).length,
+      end: position + matches(/^[\w-]*[ \t]*(?:=[ \t]*)?/, after).length,
       prefix,
       fields: Object.keys(options),
       kinds: propKinds(client, options),
@@ -777,9 +904,7 @@ function confCompletion(
       : Object.fromEntries(fields.map((k) => [k, "kw"]));
   return {
     start: position - prefix.length,
-    end:
-      position +
-      matches(/^[\w-]*[ \t]*(?:[=,][ \t]*)?/, text.slice(position)).length,
+    end: position + matches(/^[\w-]*[ \t]*(?:[=,][ \t]*)?/, after).length,
     prefix,
     fields,
     kinds,

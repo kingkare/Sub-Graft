@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
+import { entryStateKey, isEntryEnabled } from "@/shared/model.js";
 import UiPanel from "@/components/ui/UiPanel.vue";
 import UiEntryCard from "@/components/ui/UiEntryCard.vue";
 import UiEntryList from "@/components/ui/UiEntryList.vue";
@@ -11,10 +12,32 @@ import UiField from "@/components/ui/UiField.vue";
 
 const store = useSubGraft();
 const { t } = useI18n();
-const i = computed(() => store.cfg.value.inbound);
+const c = computed(() => store.cfg.value);
+const i = computed(() => c.value.inbound);
 const order = computed(
   () => store.state.project.uiOrder.xray?.inboundEntries || ["socks", "http", "tun", "dns"],
 );
+
+function isBuiltinEnabled(entryName, field) {
+  return Boolean(i.value?.[field]) && isEntryEnabled(c.value, "inbound.entries", entryName);
+}
+
+const builtinEnabled = computed(() => ({
+  socks: isBuiltinEnabled("socks", "socks"),
+  http: isBuiltinEnabled("http", "http"),
+  tun: isBuiltinEnabled("tun", "tun"),
+  dns: isBuiltinEnabled("dns", "dnsInbound"),
+}));
+
+function setBuiltinToggle(field, entryName, checked) {
+  const next = Boolean(checked);
+  i.value[field] = next;
+  const key = entryStateKey("inbound.entries", entryName);
+  if (c.value.entryEnabled && Object.hasOwn(c.value.entryEnabled, key)) {
+    delete c.value.entryEnabled[key];
+  }
+  store.save({ markCustom: true });
+}
 </script>
 
 <template>
@@ -33,20 +56,20 @@ const order = computed(
           item-id="socks"
           :name="t('SOCKS5 入站', 'SOCKS5 Inbound')"
           type-badge="socks"
-          :preview="`${i.socksTag || 'socks-in'} · ${i.socksListen}:${i.socksPort}${i.socks ? '' : t(' · 未启用', ' · Disabled')}`"
-          :disabled="!i.socks"
+          :preview="`${i.socksTag || 'socks-in'} · ${i.socksListen}:${i.socksPort}${builtinEnabled.socks ? '' : t(' · 未启用', ' · Disabled')}`"
+          :disabled="!builtinEnabled.socks"
           sort-zone="inbound.entries"
           :sort-index="idx"
         >
           <template #controls>
-            <UiSwitch :model-value="Boolean(i.socks)" :label="t('启用 SOCKS5 入站', 'Enable SOCKS5 inbound')" @update:model-value="i.socks = $event; store.save({ markCustom: true })" />
+            <UiSwitch :model-value="builtinEnabled.socks" :label="t('启用 SOCKS5 入站', 'Enable SOCKS5 inbound')" @update:model-value="setBuiltinToggle('socks', 'socks', $event)" />
           </template>
           <p class="text-xs text-muted">{{ t('本机 SOCKS5 代理端口，支持 TCP 与 UDP 转发。', 'Local SOCKS5 proxy port supporting TCP and UDP relay.') }}</p>
-          <div class="subgraft-collapse" :data-open="i.socks ? 'true' : 'false'">
-            <div class="subgraft-collapse-inner" :inert="!i.socks">
+          <div class="subgraft-collapse" :data-open="builtinEnabled.socks ? 'true' : 'false'">
+            <div class="subgraft-collapse-inner" :inert="!builtinEnabled.socks">
               <div class="space-y-2.5 px-0.5 pb-1">
                 <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <UiField :label="t('标签 · tag', 'Tag')" :model-value="i.socksTag || 'socks-in'" placeholder="socks-in" @update:model-value="i.socksTag = $event" @typing="store.saveTyping('xi.st', { markCustom: true })" @commit="store.endEditGroup()" />
+                  <UiField :label="t('标签 · tag', 'Tag')" :model-value="i.socksTag ?? 'socks-in'" placeholder="socks-in" @update:model-value="i.socksTag = $event" @typing="store.saveTyping('xi.st', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField :label="t('监听地址 · listen', 'Listen Address')" :model-value="i.socksListen" placeholder="127.0.0.1" @update:model-value="i.socksListen = $event" @typing="store.saveTyping('xi.sl', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField :label="t('端口 · port', 'Port')" :model-value="i.socksPort" type="number" placeholder="10808" @update:model-value="i.socksPort = $event" @typing="store.saveTyping('xi.sp', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField :label="t('认证方式 · auth', 'Authentication')" :model-value="i.socksAuth || 'noauth'" :options="['noauth', 'password']" inline compact @update:model-value="i.socksAuth = $event" @commit="store.save({ markCustom: true })" />
@@ -73,20 +96,20 @@ const order = computed(
           item-id="http"
           :name="t('HTTP 入站', 'HTTP Inbound')"
           type-badge="http"
-          :preview="`${i.httpTag || 'http-in'} · ${i.httpListen}:${i.httpPort}${i.http ? '' : t(' · 未启用', ' · Disabled')}`"
-          :disabled="!i.http"
+          :preview="`${i.httpTag || 'http-in'} · ${i.httpListen}:${i.httpPort}${builtinEnabled.http ? '' : t(' · 未启用', ' · Disabled')}`"
+          :disabled="!builtinEnabled.http"
           sort-zone="inbound.entries"
           :sort-index="idx"
         >
           <template #controls>
-            <UiSwitch :model-value="Boolean(i.http)" :label="t('启用 HTTP 入站', 'Enable HTTP inbound')" @update:model-value="i.http = $event; store.save({ markCustom: true })" />
+            <UiSwitch :model-value="builtinEnabled.http" :label="t('启用 HTTP 入站', 'Enable HTTP inbound')" @update:model-value="setBuiltinToggle('http', 'http', $event)" />
           </template>
           <p class="text-xs text-muted">{{ t('本机 HTTP / HTTPS 代理端口。', 'Local HTTP / HTTPS proxy port.') }}</p>
-          <div class="subgraft-collapse" :data-open="i.http ? 'true' : 'false'">
-            <div class="subgraft-collapse-inner" :inert="!i.http">
+          <div class="subgraft-collapse" :data-open="builtinEnabled.http ? 'true' : 'false'">
+            <div class="subgraft-collapse-inner" :inert="!builtinEnabled.http">
               <div class="space-y-2.5 px-0.5 pb-1">
                 <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <UiField :label="t('标签 · tag', 'Tag')" :model-value="i.httpTag || 'http-in'" placeholder="http-in" @update:model-value="i.httpTag = $event" @typing="store.saveTyping('xi.ht', { markCustom: true })" @commit="store.endEditGroup()" />
+                  <UiField :label="t('标签 · tag', 'Tag')" :model-value="i.httpTag ?? 'http-in'" placeholder="http-in" @update:model-value="i.httpTag = $event" @typing="store.saveTyping('xi.ht', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField :label="t('监听地址 · listen', 'Listen Address')" :model-value="i.httpListen" placeholder="127.0.0.1" @update:model-value="i.httpListen = $event" @typing="store.saveTyping('xi.hl', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField :label="t('端口 · port', 'Port')" :model-value="i.httpPort" type="number" placeholder="10809" @update:model-value="i.httpPort = $event" @typing="store.saveTyping('xi.hp', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField :label="t('认证用户名（可选）', 'Username (Optional)')" :model-value="i.httpUsername" sensitive @update:model-value="i.httpUsername = $event" @typing="store.saveTyping('xi.hu', { markCustom: true })" @commit="store.endEditGroup()" />
@@ -106,20 +129,20 @@ const order = computed(
           item-id="tun"
           :name="t('TUN 虚拟网卡', 'TUN Interface')"
           type-badge="tun"
-          :preview="`${i.tunTag || 'tun-in'} · ${i.tunName || 'xray0'}${i.tun ? '' : t(' · 未启用', ' · Disabled')}`"
-          :disabled="!i.tun"
+          :preview="`${i.tunTag || 'tun-in'} · ${i.tunName || 'xray0'}${builtinEnabled.tun ? '' : t(' · 未启用', ' · Disabled')}`"
+          :disabled="!builtinEnabled.tun"
           sort-zone="inbound.entries"
           :sort-index="idx"
         >
           <template #controls>
-            <UiSwitch :model-value="Boolean(i.tun)" :label="t('启用 TUN 入站', 'Enable TUN inbound')" @update:model-value="i.tun = $event; store.save({ markCustom: true })" />
+            <UiSwitch :model-value="builtinEnabled.tun" :label="t('启用 TUN 入站', 'Enable TUN inbound')" @update:model-value="setBuiltinToggle('tun', 'tun', $event)" />
           </template>
           <p class="text-xs text-muted">{{ t('运行 Xray 客户端时需要管理员 / root 网络权限。', 'Requires administrator or root network privileges when running Xray.') }}</p>
-          <div class="subgraft-collapse" :data-open="i.tun ? 'true' : 'false'">
-            <div class="subgraft-collapse-inner" :inert="!i.tun">
+          <div class="subgraft-collapse" :data-open="builtinEnabled.tun ? 'true' : 'false'">
+            <div class="subgraft-collapse-inner" :inert="!builtinEnabled.tun">
               <div class="space-y-2.5 px-0.5 pb-1">
                 <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <UiField :label="t('标签 · tag', 'Tag')" :model-value="i.tunTag || 'tun-in'" placeholder="tun-in" @update:model-value="i.tunTag = $event" @typing="store.saveTyping('xi.tt', { markCustom: true })" @commit="store.endEditGroup()" />
+                  <UiField :label="t('标签 · tag', 'Tag')" :model-value="i.tunTag ?? 'tun-in'" placeholder="tun-in" @update:model-value="i.tunTag = $event" @typing="store.saveTyping('xi.tt', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField :label="t('网卡名称 · name', 'Interface Name')" :model-value="i.tunName" placeholder="xray0" @update:model-value="i.tunName = $event" @typing="store.saveTyping('xi.tn', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField label="MTU" :model-value="i.tunMtu ?? 1500" type="number" placeholder="1500" @update:model-value="i.tunMtu = $event" @typing="store.saveTyping('xi.tm', { markCustom: true })" @commit="store.endEditGroup()" />
                   <UiField :label="t('描述 · desc', 'Description')" :model-value="i.tunDesc" :placeholder="t('可选网卡描述', 'Optional interface description')" @update:model-value="i.tunDesc = $event" @typing="store.saveTyping('xi.tdesc', { markCustom: true })" @commit="store.endEditGroup()" />
@@ -143,19 +166,19 @@ const order = computed(
           item-id="dns"
           :name="t('本地 DNS 入站', 'Local DNS Inbound')"
           type-badge="tunnel"
-          :preview="`${i.dnsTag || 'dns-in'} · ${i.dnsListen}:${i.dnsPort}${i.dnsInbound ? '' : t(' · 未启用', ' · Disabled')}`"
-          :disabled="!i.dnsInbound"
+          :preview="`${i.dnsTag || 'dns-in'} · ${i.dnsListen}:${i.dnsPort}${builtinEnabled.dns ? '' : t(' · 未启用', ' · Disabled')}`"
+          :disabled="!builtinEnabled.dns"
           sort-zone="inbound.entries"
           :sort-index="idx"
         >
           <template #controls>
-            <UiSwitch :model-value="Boolean(i.dnsInbound)" :label="t('启用本地 DNS 隧道入站', 'Enable local DNS inbound')" @update:model-value="i.dnsInbound = $event; store.save({ markCustom: true })" />
+            <UiSwitch :model-value="builtinEnabled.dns" :label="t('启用本地 DNS 隧道入站', 'Enable local DNS inbound')" @update:model-value="setBuiltinToggle('dnsInbound', 'dns', $event)" />
           </template>
           <p class="text-xs text-muted">{{ t('将发往本机 DNS 端口的查询转发到 Xray 内置 dns-out（FakeDNS 常用）。', 'Forwards queries sent to the local DNS port into Xray\'s built-in DNS outbound (commonly used with FakeDNS).') }}</p>
-          <div class="subgraft-collapse" :data-open="i.dnsInbound ? 'true' : 'false'">
-            <div class="subgraft-collapse-inner" :inert="!i.dnsInbound">
+          <div class="subgraft-collapse" :data-open="builtinEnabled.dns ? 'true' : 'false'">
+            <div class="subgraft-collapse-inner" :inert="!builtinEnabled.dns">
               <div class="grid grid-cols-1 gap-3 px-0.5 pb-1 sm:grid-cols-2">
-                <UiField :label="t('标签 · tag', 'Tag')" :model-value="i.dnsTag || 'dns-in'" placeholder="dns-in" @update:model-value="i.dnsTag = $event" @typing="store.saveTyping('xi.dt', { markCustom: true })" @commit="store.endEditGroup()" />
+                <UiField :label="t('标签 · tag', 'Tag')" :model-value="i.dnsTag ?? 'dns-in'" placeholder="dns-in" @update:model-value="i.dnsTag = $event" @typing="store.saveTyping('xi.dt', { markCustom: true })" @commit="store.endEditGroup()" />
                 <UiField :label="t('监听地址 · listen', 'Listen Address')" :model-value="i.dnsListen" placeholder="127.0.0.1" @update:model-value="i.dnsListen = $event" @typing="store.saveTyping('xi.dl', { markCustom: true })" @commit="store.endEditGroup()" />
                 <UiField :label="t('监听端口 · port', 'Listen Port')" :model-value="i.dnsPort ?? 1053" type="number" placeholder="1053" @update:model-value="i.dnsPort = $event" @typing="store.saveTyping('xi.dp', { markCustom: true })" @commit="store.endEditGroup()" />
                 <UiField :label="t('目标 DNS · address', 'Target DNS Address')" :model-value="i.dnsAddress" placeholder="1.1.1.1" @update:model-value="i.dnsAddress = $event" @typing="store.saveTyping('xi.da', { markCustom: true })" @commit="store.endEditGroup()" />

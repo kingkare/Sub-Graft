@@ -3,7 +3,11 @@ import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import { isEntryEnabled } from "@/shared/model.js";
-import { SINGBOX_SERVERLESS_DNS_TYPES } from "@/shared/compiler/shared.js";
+import {
+  SINGBOX_SERVERLESS_DNS_TYPES,
+  singboxDnsSupportsDialer,
+  singboxDomainResolverTag,
+} from "@/shared/compiler/shared.js";
 import { withAddRow } from "@/utils/format-label.js";
 import {
   detourOptions as getDetourOptions,
@@ -22,15 +26,6 @@ const { t } = useI18n();
 const c = computed(() => store.cfg.value);
 const d = computed(() => c.value.dns);
 
-const NO_DIALER_DNS_TYPES = new Set([
-  "fakeip",
-  "hosts",
-  "local",
-  "resolved",
-  "tailscale",
-  "openconnect",
-  "openvpn",
-]);
 const INTERFACE_DNS_TYPES = new Set(["dhcp", "mdns"]);
 
 const serverTypeOptions = computed(() => [
@@ -56,10 +51,6 @@ const detourOptions = computed(() => getDetourOptions(store));
 const serverAddPos = computed(() =>
   store.addPosition("dns.servers", d.value.servers.length, 0),
 );
-const serverEntries = computed(() =>
-  withAddRow(d.value.servers, serverAddPos.value, (s, idx) => s.id ?? idx),
-);
-
 function isServerlessDnsType(type) {
   return SINGBOX_SERVERLESS_DNS_TYPES.has(type);
 }
@@ -84,6 +75,41 @@ function resolverOptionsFor(s) {
   return getResolverOptions(c.value, { excludeId: s.id });
 }
 
+function setServerResolver(server, next) {
+  const tag = String(next ?? "").trim();
+  if (!tag) {
+    server.resolver = "";
+    return;
+  }
+  const current = server.resolver;
+  server.resolver =
+    current && typeof current === "object" && !Array.isArray(current)
+      ? { ...current, server: tag }
+      : tag;
+}
+
+const serverEntries = computed(() =>
+  withAddRow(d.value.servers, serverAddPos.value, (s, idx) => s.id ?? idx).map((entry) => {
+    if (entry.isAdd) return entry;
+    const s = entry.item;
+    const supportsDialer = singboxDnsSupportsDialer(s.type);
+    return {
+      ...entry,
+      enabled: isEntryEnabled(c.value, "dns.servers", s, entry.idx),
+      name:
+        String(s.tag || "").trim() ||
+        s.type ||
+        s.server ||
+        t("DNS 服务器", "DNS Server"),
+      preview: serverPreview(s),
+      isServerless: isServerlessDnsType(s.type),
+      supportsDialer,
+      resolverTag: supportsDialer ? singboxDomainResolverTag(s.resolver) : "",
+      resolverOptions: supportsDialer ? resolverOptionsFor(s) : [],
+    };
+  }),
+);
+
 function onServerTypeChange(server, nextType) {
   server.type = nextType;
   if (nextType !== "fakeip") {
@@ -104,7 +130,7 @@ function onServerTypeChange(server, nextType) {
   } else if (!["https", "h3"].includes(nextType)) {
     delete server.path;
   }
-  if (NO_DIALER_DNS_TYPES.has(nextType)) {
+  if (!singboxDnsSupportsDialer(nextType)) {
     delete server.detour;
     delete server.resolver;
   }
@@ -128,17 +154,17 @@ function onServerTypeChange(server, nextType) {
           v-else
           kind="dns.servers"
           :item-id="entry.item.id ?? entry.idx"
-          :name="String(entry.item.tag || '').trim() || entry.item.type || entry.item.server || t('DNS 服务器', 'DNS Server')"
+          :name="entry.name"
           :type-badge="entry.item.type"
-          :preview="serverPreview(entry.item)"
+          :preview="entry.preview"
           :target-badge="entry.item.detour || ''"
-          :disabled="!isEntryEnabled(c, 'dns.servers', entry.item, entry.idx)"
+          :disabled="!entry.enabled"
           sort-zone="dns.servers"
           :sort-index="entry.idx"
         >
           <template #controls>
             <UiSwitch
-              :model-value="isEntryEnabled(c, 'dns.servers', entry.item, entry.idx)"
+              :model-value="entry.enabled"
               :label="t('启用条目', 'Enable entry')"
               @update:model-value="store.toggleEntryEnabled('dns.servers', entry.item, entry.idx, $event)"
             />
@@ -180,15 +206,15 @@ function onServerTypeChange(server, nextType) {
             </template>
             <template v-else-if="entry.item.type === 'dhcp' || entry.item.type === 'mdns'">
               <UiField :label="t('监听网卡 · interface（可选）', 'Interface (Optional)')" :model-value="entry.item.interfaceName" :placeholder="t('留空自动检测', 'Auto-detect if empty')" @update:model-value="entry.item.interfaceName = $event" @typing="store.saveTyping(`sbs-if:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
-              <UiField :label="t('出站 · detour', 'Outbound')" :model-value="entry.item.detour === 'DIRECT' ? '' : entry.item.detour || ''" :options="detourOptions" dropdown clearable placeholder="DIRECT" @update:model-value="entry.item.detour = $event" @commit="store.save({ markCustom: true })" />
-              <UiField :label="t('域名解析器 · domain_resolver', 'Domain Resolver')" :model-value="entry.item.resolver || ''" :options="resolverOptionsFor(entry.item)" dropdown clearable :placeholder="t('跟随路由默认', 'Follow route default')" @update:model-value="entry.item.resolver = $event" @commit="store.save({ markCustom: true })" />
             </template>
-            <template v-else-if="!isServerlessDnsType(entry.item.type)">
+            <template v-else-if="!entry.isServerless">
               <UiField :label="t('服务器地址 · IP 或域名', 'Server Address (IP or Domain)')" :model-value="entry.item.server" @update:model-value="entry.item.server = $event" @typing="store.saveTyping(`sbs-srv:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
               <UiField :label="t('端口', 'Port')" :model-value="entry.item.port" type="number" @update:model-value="entry.item.port = $event" @typing="store.saveTyping(`sbs-port:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
               <UiField v-if="['https', 'h3'].includes(entry.item.type)" :label="t('请求路径', 'Request Path')" :model-value="entry.item.path" placeholder="/dns-query" @update:model-value="entry.item.path = $event" @typing="store.saveTyping(`sbs-path:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+            </template>
+            <template v-if="entry.supportsDialer">
               <UiField :label="t('出站 · detour', 'Outbound')" :model-value="entry.item.detour === 'DIRECT' ? '' : entry.item.detour || ''" :options="detourOptions" dropdown clearable placeholder="DIRECT" @update:model-value="entry.item.detour = $event" @commit="store.save({ markCustom: true })" />
-              <UiField :label="t('域名解析器', 'Domain Resolver')" :model-value="entry.item.resolver || ''" :options="resolverOptionsFor(entry.item)" dropdown clearable :placeholder="t('跟随路由默认', 'Follow route default')" @update:model-value="entry.item.resolver = $event" @commit="store.save({ markCustom: true })" />
+              <UiField :label="t('域名解析器 · domain_resolver', 'Domain Resolver')" :model-value="entry.resolverTag" :options="entry.resolverOptions" dropdown clearable :placeholder="t('跟随路由默认', 'Follow route default')" @update:model-value="setServerResolver(entry.item, $event)" @commit="store.save({ markCustom: true })" />
             </template>
           </div>
         </UiEntryCard>

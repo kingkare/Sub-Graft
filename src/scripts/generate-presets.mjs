@@ -8,15 +8,7 @@ import {
   defaultClient,
   newRule,
 } from "../shared/model.js";
-import {
-  SINGBOX_MANAGED_ROUTE_RULE_ACTION_KEYS,
-  SINGBOX_MANAGED_ROUTE_RULE_MATCH_KEYS,
-  SINGBOX_ROUTE_RULE_MATCH_KEYS,
-  classifySingboxRuleType,
-  omitKeys,
-  parseIni,
-  tagAlias,
-} from "../shared/compiler/shared.js";
+import { parseIni } from "../shared/compiler/shared.js";
 import { syncClash } from "../shared/section-sync/clash.js";
 import { syncSingbox } from "../shared/section-sync/singbox.js";
 import { syncIni } from "../shared/section-sync/ini.js";
@@ -86,47 +78,13 @@ function singboxPreset(native, clashGroups, mode) {
     http_clients: native.http_clients,
     route: { rule_set: native.route.rule_set, default_http_client: native.route.default_http_client },
   };
-  const sources = new Map(native.route.rule_set.map((s) => [s.tag, sourceFile(s.tag, s.url)]));
-  config.rules = [];
-  config.nativeRouteAnchors = [];
+  const ruleSetTags = new Set(native.route.rule_set.map((s) => s.tag));
   for (const rule of native.route.rules) {
-    if (!rule.outbound && (rule.action !== "reject" || rule.type === "logical")) {
-      config.nativeRouteAnchors.push({ after: config.rules.length, rule });
-      continue;
+    for (const tag of [rule.rule_set].flat().filter(Boolean)) {
+      if (!ruleSetTags.has(tag)) throw Error("缺少 sing-box 规则集：" + tag);
     }
-
-    const type = classifySingboxRuleType(rule, SINGBOX_ROUTE_RULE_MATCH_KEYS, {
-      allowRuleSetClashMode: true,
-      fallback: "native",
-    });
-    const tags = [rule.rule_set].flat().filter(Boolean);
-    const ruleSources = tags.map((tag) => {
-      if (!sources.has(tag)) throw Error("缺少 sing-box 规则集：" + tag);
-      return sources.get(tag);
-    });
-    const ruleType = ruleSources.length ? "ruleset" : type;
-    const remainder =
-      ruleType === "native"
-        ? rule
-        : omitKeys(rule, [
-            ...SINGBOX_MANAGED_ROUTE_RULE_MATCH_KEYS,
-            ...SINGBOX_MANAGED_ROUTE_RULE_ACTION_KEYS,
-          ]);
-    if (ruleType === "ruleset" && typeof rule.clash_mode === "string" && rule.clash_mode.trim()) {
-      remainder.clash_mode = rule.clash_mode.trim();
-    }
-    config.rules.push({
-      ...newRule(),
-      name: tags.join(" / ") || [rule[type]].flat().filter(Boolean).join(" / ") || rule.action,
-      type: ruleType,
-      values: type === "native" ? "" : [rule[type]].flat().filter(Boolean).join("\n"),
-      sources: ruleSources,
-      action: rule.action || "",
-      policy: rule.action === "reject" ? "REJECT" : tagAlias(rule.outbound),
-      ...(Object.keys(remainder).length ? { nativeRule: remainder } : {}),
-      ...(rule.method ? { rejectMethod: rule.method } : {}),
-    });
   }
+  delete config.nativeRouteAnchors;
   config.templateId = mode;
   config.templateName = BUILTIN_TEMPLATE_NAMES[mode];
   return config;

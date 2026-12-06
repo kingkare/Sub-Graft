@@ -43,7 +43,8 @@ const indicatorClass = computed(() => {
     <Transition name="subgraft-fade">
       <div
         v-if="store.state.appView === 'config'"
-        class="relative z-30 col-start-1 row-start-1 ml-3 flex min-w-0 items-center gap-1.5 self-center md:hidden"
+        data-mobile-chrome="top"
+        class="subgraft-mobile-top-left flex min-w-0 items-center gap-1.5 md:hidden"
       >
         <div
           class="subgraft-client-pill flex h-[42px] min-w-0 max-w-[144px] items-center rounded-full border border-glass-border bg-glass shadow-capsule backdrop-blur-xl"
@@ -90,7 +91,8 @@ const indicatorClass = computed(() => {
     <div class="relative flex items-center justify-center max-md:contents">
       <nav
         :aria-label="t('主导航', 'Main navigation')"
-        class="relative isolate grid w-[min(352px,100%)] max-w-full grid-cols-3 gap-0.5 rounded-full border border-glass-border bg-glass p-1 shadow-capsule backdrop-blur-xl max-md:col-span-2 max-md:row-start-3 max-md:mt-2 max-md:w-[min(calc(100%-24px),368px)] max-md:justify-self-center"
+        data-mobile-chrome="bottom"
+        class="subgraft-mobile-dock relative isolate grid w-[min(352px,100%)] max-w-full grid-cols-3 gap-0.5 rounded-full border border-glass-border bg-glass p-1 shadow-capsule backdrop-blur-xl"
       >
         <span
           aria-hidden="true"
@@ -122,7 +124,8 @@ const indicatorClass = computed(() => {
       <div
         role="group"
         :aria-label="t('语言与项目链接', 'Language and project links')"
-        class="inline-flex items-center gap-0.5 rounded-full border border-glass-border bg-glass shadow-capsule backdrop-blur-xl max-md:col-start-2 max-md:row-start-1 max-md:mr-3 max-md:h-[42px] max-md:self-center max-md:justify-self-end max-md:p-0.5 md:absolute md:top-1/2 md:left-[calc(100%+10px)] md:-translate-y-1/2 md:p-1"
+        data-mobile-chrome="top"
+        class="subgraft-mobile-top-right inline-flex items-center gap-0.5 rounded-full border border-glass-border bg-glass shadow-capsule backdrop-blur-xl md:absolute md:top-1/2 md:left-[calc(100%+10px)] md:-translate-y-1/2 md:p-1"
       >
         <button
           type="button"

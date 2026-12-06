@@ -85,7 +85,18 @@ const balancerAddPos = computed(() =>
   store.addPosition("balancers", (c.value.balancers || []).length, 0),
 );
 const balancerEntries = computed(() =>
-  withAddRow(c.value.balancers || [], balancerAddPos.value, (b, idx) => b.id ?? idx),
+  withAddRow(c.value.balancers || [], balancerAddPos.value, (b, idx) => b.id ?? idx).map(
+    (entry) => {
+      if (entry.isAdd) return entry;
+      const b = entry.item;
+      return {
+        ...entry,
+        enabled: isEntryEnabled(c.value, "balancers", b, entry.idx),
+        displayName: String(b.tag || "").trim() || t("负载均衡器", "Load Balancer"),
+        preview: balancerPreview(b),
+      };
+    },
+  ),
 );
 
 function formatHostPort(address, port) {
@@ -196,15 +207,15 @@ function deleteXrayNode(index) {
               v-else
               kind="balancers"
               :item-id="entry.item.id ?? entry.idx"
-              :name="String(entry.item.tag || '').trim() || t('负载均衡器', 'Load Balancer')"
-              :preview="balancerPreview(entry.item)"
-              :disabled="!isEntryEnabled(c, 'balancers', entry.item, entry.idx)"
+              :name="entry.displayName"
+              :preview="entry.preview"
+              :disabled="!entry.enabled"
               sort-zone="balancers"
               :sort-index="entry.idx"
             >
               <template #controls>
                 <UiSwitch
-                  :model-value="isEntryEnabled(c, 'balancers', entry.item, entry.idx)"
+                  :model-value="entry.enabled"
                   :label="t('启用条目', 'Enable entry')"
                   @update:model-value="store.toggleEntryEnabled('balancers', entry.item, entry.idx, $event)"
                 />
@@ -373,14 +384,16 @@ function deleteXrayNode(index) {
                   />
                   <UiField
                     :label="t('分片长度（字节）· length', 'Fragment Length (bytes)')"
-                    :model-value="o.fragmentLength || '100-200'"
+                    :model-value="o.fragmentLength ?? '100-200'"
+                    placeholder="100-200"
                     @update:model-value="updateOutbound('fragmentLength', $event)"
                     @typing="store.saveTyping('out.fragLen', { markCustom: true })"
                     @commit="store.endEditGroup()"
                   />
                   <UiField
                     :label="t('分片间隔（毫秒）· interval', 'Fragment Interval (ms)')"
-                    :model-value="o.fragmentInterval || '10-20'"
+                    :model-value="o.fragmentInterval ?? '10-20'"
+                    placeholder="10-20"
                     @update:model-value="updateOutbound('fragmentInterval', $event)"
                     @typing="store.saveTyping('out.fragInt', { markCustom: true })"
                     @commit="store.endEditGroup()"

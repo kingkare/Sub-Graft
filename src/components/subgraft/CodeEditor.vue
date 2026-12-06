@@ -6,14 +6,20 @@ import { DEFAULT_EDITOR_THEME } from "@/shared/editor-themes.js";
 import { validateEditor } from "@/shared/compiler.js";
 import {
   EDITOR_PAIRS,
+  applyTextareaEdit,
   editorDiagnostic,
   getLoadedCompletion,
   indentationEdit,
   lineStartAt,
   loadEditorCompletion,
   newlineEdit,
+  visualColumnWidth,
 } from "@/utils/editor-helpers.js";
-import { tokenizeCode } from "@/utils/editor-highlight.js";
+import {
+  initialHighlightState,
+  normalizeHighlightFormat,
+  tokenizeLine,
+} from "@/utils/editor-highlight.js";
 import UiIcon from "@/components/ui/UiIcon.vue";
 import UiScrollbar from "@/components/ui/UiScrollbar.vue";
 
@@ -31,221 +37,6 @@ function countLines(text) {
   let idx = -1;
   while ((idx = text.indexOf("\n", idx + 1)) !== -1) lines++;
   return lines;
-}
-
-function normalizeHighlightFormat(format) {
-  const fmt = String(format || "yaml").toLowerCase();
-  if (fmt === "text" || fmt === "plain" || fmt === "txt") return "text";
-  if (fmt === "json" || fmt === "jsonc") return "json";
-  if (fmt === "conf" || fmt === "ini") return "conf";
-  return "yaml";
-}
-
-function initialLineState(fmt) {
-  if (fmt === "json") return false;
-  if (fmt === "yaml") return "-1:0";
-  return 0;
-}
-
-function leadingWhitespaceCount(line) {
-  let i = 0;
-  const len = line.length;
-  while (i < len && (line[i] === " " || line[i] === "\t")) i++;
-  return i;
-}
-
-function isYamlDocMarker(line, start) {
-  const len = line.length;
-  if (!line.startsWith("---", start) && !line.startsWith("...", start)) return false;
-  const after = line[start + 3];
-  return start + 3 === len || after === " " || after === "\t";
-}
-
-function scanJsonBlockComment(line, inBlockComment) {
-  let inBlock = inBlockComment;
-  let i = 0;
-  const len = line.length;
-  while (i < len) {
-    if (inBlock) {
-      const end = line.indexOf("*/", i);
-      if (end < 0) return true;
-      inBlock = false;
-      i = end + 2;
-      continue;
-    }
-    const ch = line[i];
-    if (ch === '"') {
-      i++;
-      while (i < len) {
-        if (line[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (line[i] === '"') {
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if (ch === "/" && line[i + 1] === "/") return false;
-    if (ch === "/" && line[i + 1] === "*") {
-      const end = line.indexOf("*/", i + 2);
-      if (end < 0) return true;
-      i = end + 2;
-      continue;
-    }
-    i++;
-  }
-  return inBlock;
-}
-
-function updateYamlFlowDepth(tokens, initialDepth) {
-  let depth = initialDepth;
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (tok.type !== "punct") continue;
-    for (let j = 0; j < tok.text.length; j++) {
-      const ch = tok.text[j];
-      if (ch === "{" || ch === "[") depth++;
-      else if (ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
-    }
-  }
-  return depth;
-}
-
-function yamlTokensStartBlockScalar(tokens) {
-  let hasBlockKeyword = false;
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (tok.type === "section") return false;
-    if (tok.type === "keyword" && (tok.text[0] === "|" || tok.text[0] === ">")) {
-      hasBlockKeyword = true;
-    }
-  }
-  return hasBlockKeyword;
-}
-
-function parseYamlState(state) {
-  const sep = state.indexOf(":");
-  return [Number(state.slice(0, sep)), Number(state.slice(sep + 1))];
-}
-
-function tokenizeLineWithState(line, fmt, prevState) {
-  if (fmt === "text") {
-    return { tokens: line ? [{ type: "plain", text: line }] : [], state: 0 };
-  }
-  if (fmt === "conf") {
-    return { tokens: tokenizeCode(line, "conf")[0] || [], state: 0 };
-  }
-  if (fmt === "json") {
-    if (!prevState) {
-      const tokens = tokenizeCode(line, "json")[0] || [];
-      const nextState = line.includes("/*") ? scanJsonBlockComment(line, false) : false;
-      return { tokens, state: nextState };
-    }
-    if (!line.includes("*/")) {
-      return { tokens: line ? [{ type: "comment", text: line }] : [], state: true };
-    }
-    const tokens = tokenizeCode("/*\n" + line, "json")[1] || [];
-    return { tokens, state: scanJsonBlockComment(line, true) };
-  }
-  let [blockIndent, flowDepth] = parseYamlState(prevState);
-  const firstNonWs = leadingWhitespaceCount(line);
-  if (firstNonWs === line.length) {
-    return { tokens: line ? [{ type: "plain", text: line }] : [], state: prevState };
-  }
-  if (blockIndent >= 0) {
-    if (firstNonWs > blockIndent) {
-      const tokens =
-        firstNonWs > 0
-          ? [
-              { type: "plain", text: line.slice(0, firstNonWs) },
-              { type: "string", text: line.slice(firstNonWs) },
-            ]
-          : [{ type: "string", text: line }];
-      return { tokens, state: prevState };
-    }
-    blockIndent = -1;
-  }
-  if (line[firstNonWs] === "#") {
-    const tokens =
-      firstNonWs > 0
-        ? [
-            { type: "plain", text: line.slice(0, firstNonWs) },
-            { type: "comment", text: line.slice(firstNonWs) },
-          ]
-        : [{ type: "comment", text: line }];
-    return { tokens, state: `-1:${flowDepth}` };
-  }
-  if (isYamlDocMarker(line, firstNonWs)) {
-    const tokens = tokenizeCode(line, "yaml")[0] || [];
-    return { tokens, state: `-1:${updateYamlFlowDepth(tokens, 0)}` };
-  }
-  if (flowDepth > 0) {
-    const tokens = tokenizeCode(`x: ${"{".repeat(flowDepth)}\n${line}`, "yaml")[1] || [];
-    return { tokens, state: `-1:${updateYamlFlowDepth(tokens, flowDepth)}` };
-  }
-  const tokens = tokenizeCode(line, "yaml")[0] || [];
-  const nextFlow = updateYamlFlowDepth(tokens, 0);
-  const nextBlock = yamlTokensStartBlockScalar(tokens) ? firstNonWs : -1;
-  return { tokens, state: `${nextBlock}:${nextFlow}` };
-}
-
-function computeFullExitStates(lines, tokenLines, fmt) {
-  const states = new Array(lines.length);
-  if (fmt === "text" || fmt === "conf") {
-    states.fill(0);
-    return states;
-  }
-  if (fmt === "json") {
-    let inBlock = false;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (inBlock || line.includes("/*")) {
-        inBlock = scanJsonBlockComment(line, inBlock);
-      }
-      states[i] = inBlock;
-    }
-    return states;
-  }
-  let blockIndent = -1;
-  let flowDepth = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const firstNonWs = leadingWhitespaceCount(line);
-    if (firstNonWs === line.length) {
-      states[i] = `${blockIndent}:${flowDepth}`;
-      continue;
-    }
-    if (blockIndent >= 0) {
-      if (firstNonWs > blockIndent) {
-        states[i] = `${blockIndent}:${flowDepth}`;
-        continue;
-      }
-      blockIndent = -1;
-    }
-    if (line[firstNonWs] === "#") {
-      states[i] = `-1:${flowDepth}`;
-      continue;
-    }
-    const toks = tokenLines[i] || [];
-    if (isYamlDocMarker(line, firstNonWs)) {
-      flowDepth = updateYamlFlowDepth(toks, 0);
-      states[i] = `-1:${flowDepth}`;
-      continue;
-    }
-    if (flowDepth > 0) {
-      flowDepth = updateYamlFlowDepth(toks, flowDepth);
-      states[i] = `-1:${flowDepth}`;
-      continue;
-    }
-    flowDepth = updateYamlFlowDepth(toks, 0);
-    blockIndent = yamlTokensStartBlockScalar(toks) ? firstNonWs : -1;
-    states[i] = `${blockIndent}:${flowDepth}`;
-  }
-  return states;
 }
 
 const props = defineProps({
@@ -295,6 +86,8 @@ let highlightTimer = null;
 let scrollRaf = 0;
 let resizeObserver;
 let completionListenersBound = false;
+let localEditValue = null;
+let isApplyingEdit = false;
 
 let cachedFormat = "";
 let cachedLines = [];
@@ -306,7 +99,7 @@ const activeTheme = computed(
 );
 
 const normalizedText = computed(() =>
-  String(props.modelValue ?? "").replace(/\r\n/g, "\n"),
+  String(props.modelValue ?? "").replace(/\r\n?/g, "\n"),
 );
 
 const lineCount = computed(() => countLines(normalizedText.value));
@@ -367,42 +160,51 @@ function diffLineBounds(oldLines, nextLines) {
   };
 }
 
-function updateHighlightCache(text, format) {
+function updateHighlightCache(text, format, precomputed = null) {
   const fmt = normalizeHighlightFormat(format);
-  const nextLines = text.split("\n");
+  const nextLines = precomputed?.nextLines ?? text.split("\n");
 
   if (fmt !== cachedFormat || !cachedLines.length) {
-    const tokens = tokenizeCode(text, format);
+    const tokens = new Array(nextLines.length);
+    const states = new Array(nextLines.length);
+    let state = initialHighlightState(fmt);
+    for (let i = 0; i < nextLines.length; i++) {
+      const res = tokenizeLine(nextLines[i], fmt, state);
+      tokens[i] = res.tokens;
+      states[i] = res.state;
+      state = res.state;
+    }
     cachedFormat = fmt;
     cachedLines = nextLines;
     cachedTokens = tokens;
-    cachedExitStates = computeFullExitStates(nextLines, tokens, fmt);
+    cachedExitStates = states;
     highlightedLines.value = tokens;
     return;
   }
 
-  const { firstDiff, oldEnd, newEnd } = diffLineBounds(cachedLines, nextLines);
+  const { firstDiff, oldEnd, newEnd } =
+    precomputed?.bounds ?? diffLineBounds(cachedLines, nextLines);
   if (firstDiff === cachedLines.length && firstDiff === nextLines.length) {
     return;
   }
 
   const nextTokens = cachedTokens.slice(0, firstDiff);
   const nextStates = cachedExitStates.slice(0, firstDiff);
-  let state = firstDiff > 0 ? cachedExitStates[firstDiff - 1] : initialLineState(fmt);
+  let state = firstDiff > 0 ? cachedExitStates[firstDiff - 1] : initialHighlightState(fmt);
 
   for (let i = firstDiff; i < newEnd; i++) {
-    const res = tokenizeLineWithState(nextLines[i], fmt, state);
+    const res = tokenizeLine(nextLines[i], fmt, state);
     nextTokens.push(res.tokens);
     nextStates.push(res.state);
     state = res.state;
   }
 
-  let expectedOldEntry = oldEnd > 0 ? cachedExitStates[oldEnd - 1] : initialLineState(fmt);
+  let expectedOldEntry = oldEnd > 0 ? cachedExitStates[oldEnd - 1] : initialHighlightState(fmt);
   let tailNewIdx = newEnd;
   let tailOldIdx = oldEnd;
 
   while (tailNewIdx < nextLines.length && state !== expectedOldEntry) {
-    const res = tokenizeLineWithState(nextLines[tailNewIdx], fmt, state);
+    const res = tokenizeLine(nextLines[tailNewIdx], fmt, state);
     nextTokens.push(res.tokens);
     nextStates.push(res.state);
     state = res.state;
@@ -437,11 +239,14 @@ watch(
     }
 
     const nextLines = text.split("\n");
-    const { firstDiff, oldEnd, newEnd } = diffLineBounds(cachedLines, nextLines);
-    const changedSpan = Math.max(oldEnd - firstDiff, newEnd - firstDiff);
+    const bounds = diffLineBounds(cachedLines, nextLines);
+    const changedSpan = Math.max(
+      bounds.oldEnd - bounds.firstDiff,
+      bounds.newEnd - bounds.firstDiff,
+    );
 
     if (changedSpan <= HIGHLIGHT_DEBOUNCE_LINES) {
-      updateHighlightCache(text, format);
+      updateHighlightCache(text, format, { nextLines, bounds });
       highlightStale.value = false;
     } else {
       highlightStale.value = true;
@@ -486,9 +291,19 @@ const statusText = computed(() => {
   return t("自动检查", "Auto-check");
 });
 
-function setDiagnostics(errors, kind = "format") {
+function clearDiagnostics(nextStatus = "idle") {
+  clearTimeout(validationTimer);
+  validationTimer = null;
+  validationSeq++;
+  diagnostics.value = [];
+  diagnosticIndex.value = 0;
+  activeDiagnosticIndex.value = 0;
+  statusState.value = nextStatus;
+}
+
+function setDiagnostics(errors, kind = "format", sourceText = props.modelValue || "") {
   const list = (errors || []).map((msg) =>
-    editorDiagnostic(msg, props.modelValue || ""),
+    editorDiagnostic(msg, sourceText),
   );
   diagnostics.value = list;
   diagnosticIndex.value = 0;
@@ -504,7 +319,8 @@ function jumpToDiagnostic(advance = true) {
   activeDiagnosticIndex.value = diagnosticIndex.value;
   editor.focus({ preventScroll: true });
   if (diag?.offset !== undefined) {
-    editor.setSelectionRange(diag.offset, diag.offset);
+    const pos = Math.min(editor.value.length, Math.max(0, diag.offset));
+    editor.setSelectionRange(pos, pos);
     editor.scrollTop = Math.max(0, (diag.line - 2) * EDITOR_LINE_HEIGHT);
     syncScroll();
   }
@@ -547,9 +363,13 @@ function scheduleCheck(text) {
         locale: locale.value,
       });
       if (seq !== validationSeq) return;
-      setDiagnostics(result.errors, props.scope === "preview" ? "config" : "format");
+      setDiagnostics(
+        result.errors,
+        props.scope === "preview" ? "config" : "format",
+        text,
+      );
     } catch (error) {
-      if (seq === validationSeq) setDiagnostics([error.message]);
+      if (seq === validationSeq) setDiagnostics([error.message], "format", text);
     }
   }, 150);
 }
@@ -645,7 +465,8 @@ function positionCompletionPopup(editor) {
   const gap = 4;
   const before = editor.value.slice(0, editor.selectionStart);
   const lineIdx = countLines(before) - 1;
-  const colIdx = before.length - before.lastIndexOf("\n") - 1;
+  const lineBefore = before.slice(before.lastIndexOf("\n") + 1);
+  const colIdx = visualColumnWidth(lineBefore, 2);
   const charWidth = 7.8;
 
   const popupWidth = Math.min(
@@ -679,11 +500,13 @@ function positionCompletionPopup(editor) {
         left: `${left}px`,
         bottom: `${Math.max(pad, window.innerHeight - caretTop + gap)}px`,
         maxHeight: `${maxHeight}px`,
+        "--subgraft-popover-max-h": `${maxHeight}px`,
       }
     : {
         left: `${left}px`,
         top: `${Math.max(pad, Math.min(caretBottom + gap, window.innerHeight - maxHeight - pad))}px`,
         maxHeight: `${maxHeight}px`,
+        "--subgraft-popover-max-h": `${maxHeight}px`,
       };
 }
 
@@ -777,18 +600,41 @@ async function openCompletions(explicit = false, expectedSeq) {
 function applyEdit(edit) {
   const editor = textareaRef.value;
   if (!editor) return;
-  const next =
-    editor.value.slice(0, edit.start) + edit.text + editor.value.slice(edit.end);
-  const cursor = edit.cursor ?? edit.start + edit.text.length;
-  const selectionEnd = edit.selectionEnd ?? cursor;
+  isApplyingEdit = true;
+  let res;
+  try {
+    res = applyTextareaEdit(editor, edit);
+  } finally {
+    isApplyingEdit = false;
+  }
+  if (!res.changed) return;
+  const { next, cursor, selectionEnd, appliedNatively } = res;
+  if (next !== props.modelValue) localEditValue = next;
   emit("update:modelValue", next);
   emit("typing", next);
   diagnostics.value = [];
   scheduleCheck(next);
-  nextTick(() => {
-    editor.setSelectionRange(cursor, selectionEnd);
+  if (appliedNatively) {
     syncScroll();
-  });
+    nextTick(() => {
+      if (textareaRef.value === editor && editor.value === next) {
+        if (
+          editor.selectionStart !== cursor ||
+          editor.selectionEnd !== selectionEnd
+        ) {
+          editor.setSelectionRange(cursor, selectionEnd);
+        }
+        syncScroll();
+      }
+    });
+  } else {
+    nextTick(() => {
+      if (textareaRef.value === editor) {
+        editor.setSelectionRange(cursor, selectionEnd);
+        syncScroll();
+      }
+    });
+  }
 }
 
 function insertCompletion(field) {
@@ -811,6 +657,7 @@ function onCompositionEnd(event) {
   isComposing.value = false;
   const val = event?.target?.value;
   if (typeof val === "string" && val !== props.modelValue) {
+    localEditValue = val;
     diagnostics.value = [];
     emit("update:modelValue", val);
     emit("typing", val);
@@ -820,7 +667,9 @@ function onCompositionEnd(event) {
 }
 
 function onInput(event) {
+  if (isApplyingEdit) return;
   const val = event.target.value;
+  if (val !== props.modelValue) localEditValue = val;
   diagnostics.value = [];
   emit("update:modelValue", val);
   emit("typing", val);
@@ -969,9 +818,43 @@ watch(
   () => props.readonly,
   (isRo) => {
     if (!isRo) {
-      scheduleCheck(props.modelValue || "");
+      if (props.modelValue) {
+        scheduleCheck(props.modelValue);
+      } else {
+        clearDiagnostics("idle");
+      }
     } else {
       cancelCompletions();
+      clearTimeout(validationTimer);
+      validationTimer = null;
+      validationSeq++;
+    }
+  },
+);
+
+watch(
+  () => props.modelValue,
+  (val) => {
+    if (localEditValue !== null && val === localEditValue) {
+      localEditValue = null;
+      return;
+    }
+    localEditValue = null;
+    cancelCompletions();
+    clearDiagnostics("idle");
+    if (!props.readonly && props.scope !== "node-import" && String(val || "")) {
+      scheduleCheck(val);
+    }
+  },
+);
+
+watch(
+  [() => props.format, () => props.scope, () => props.section],
+  () => {
+    cancelCompletions();
+    clearDiagnostics("idle");
+    if (!props.readonly && props.scope !== "node-import" && String(props.modelValue || "")) {
+      scheduleCheck(props.modelValue);
     }
   },
 );
@@ -1105,7 +988,7 @@ defineExpose({
           @blur="cancelCompletions()"
           @pointerdown="cancelCompletions()"
         />
-        <UiScrollbar :target="textareaRef" axis="both" :watch-key="modelValue.length" />
+        <UiScrollbar :target="textareaRef" axis="both" :watch-key="`${lineCount}:${modelValue.length}`" />
       </div>
 
       <Teleport to="body">
@@ -1113,14 +996,15 @@ defineExpose({
           v-if="completionOpen && completionItems.length"
           ref="completionPopupRef"
           popover="manual"
+          data-subgraft-popover
           :style="completionStyle"
-          class="animate-subgraft-completion fixed inset-auto z-[100] m-0 flex w-[min(280px,calc(100vw-16px))] flex-col overflow-hidden rounded-xl border border-line bg-popover text-ink shadow-popover"
+          class="animate-subgraft-completion fixed inset-auto z-[100] m-0 flex h-auto w-[min(280px,calc(100vw-16px))] flex-col overflow-hidden rounded-xl border border-line bg-popover p-0 text-ink shadow-popover"
           @mousedown.prevent
         >
           <div
             ref="completionListRef"
             role="listbox"
-            class="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain p-1"
+            class="flex min-h-0 flex-auto max-h-[calc(var(--subgraft-popover-max-h,220px)-2px)] flex-col gap-0.5 overflow-y-auto overscroll-contain p-1"
           >
             <button
               v-for="(field, idx) in completionItems"
@@ -1128,7 +1012,7 @@ defineExpose({
               type="button"
               role="option"
               :aria-selected="idx === completionIndex"
-              class="subgraft-menu-item font-mono text-xs"
+              class="subgraft-menu-item shrink-0 font-mono text-xs"
               @click="insertCompletion(field)"
               @mouseenter="completionIndex = idx"
             >

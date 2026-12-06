@@ -75,21 +75,40 @@ export function activeClientConfig(config) {
     )
       c.inbound[key] = false;
   if (c.nativeBase?.route?.rule_set) {
-    const retainedSources = new Set(
+    const retainedTags = new Set(
       (c.rules || []).flatMap((rule) => (rule.sources || []).map(fileTag)),
     );
-    const retainedDnsTags = new Set(
-      (c.dns?.rules || []).flatMap((rule) => {
-        if (rule.type === "rule_set") return lines(rule.values);
-        const rs = rule.nativeRule?.rule_set;
-        return Array.isArray(rs) ? rs : rs ? [rs] : [];
-      }),
-    );
+    const collectRuleSetTagsFromObj = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) collectRuleSetTagsFromObj(item);
+        return;
+      }
+      const rs = node.rule_set;
+      if (typeof rs === "string" && rs.trim()) retainedTags.add(rs.trim());
+      else if (Array.isArray(rs)) {
+        for (const tag of rs) if (typeof tag === "string" && tag.trim()) retainedTags.add(tag.trim());
+      }
+      if (Array.isArray(node.rules)) collectRuleSetTagsFromObj(node.rules);
+    };
+    const collectCustomRuleSetTags = (rule) => {
+      if (rule?.type !== "custom" || typeof rule.values !== "string" || !rule.values.includes("rule_set")) return;
+      try {
+        collectRuleSetTagsFromObj(JSON.parse(rule.values));
+      } catch {
+        // Ignore draft/commented JSON while filtering disabled sources.
+      }
+    };
+    for (const rule of c.rules || []) collectCustomRuleSetTags(rule);
+    for (const rule of c.dns?.rules || []) {
+      if (rule.type === "rule_set") {
+        for (const tag of lines(rule.values)) retainedTags.add(tag);
+      }
+      if (rule.nativeRule) collectRuleSetTagsFromObj(rule.nativeRule);
+      collectCustomRuleSetTags(rule);
+    }
     c.nativeBase.route.rule_set = c.nativeBase.route.rule_set.filter(
-      (source) =>
-        !disabledRuleSources.has(source.tag) ||
-        retainedSources.has(source.tag) ||
-        retainedDnsTags.has(source.tag),
+      (source) => !disabledRuleSources.has(source.tag) || retainedTags.has(source.tag),
     );
   }
   return c;

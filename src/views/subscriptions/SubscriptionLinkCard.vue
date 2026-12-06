@@ -265,17 +265,6 @@ async function doImport() {
         </UiButton>
       </div>
     </div>
-    <p
-      v-if="!hasImportScheme && client !== 'xray'"
-      class="mt-2 text-xs leading-relaxed text-muted"
-    >
-      {{
-        t(
-          "Quantumult X 不支持一键覆盖完整配置：请复制上方链接并在客户端「设置 → 下载配置文件」中粘贴，或点击预览后下载 .conf 文件。",
-          "Quantumult X does not support one-click full-profile import: copy the link above into Settings → Download Profile, or preview and download the .conf file.",
-        )
-      }}
-    </p>
     <div v-if="challengeSiteKey" class="mt-2 flex flex-wrap items-center gap-2">
       <TurnstileModal v-if="TurnstileModal" inline :site-key="challengeSiteKey" :complete="(proof) => proof && publish(proof)" />
       <UiButton size="sm" @click="challengeSiteKey = ''">{{ t("取消验证", "Cancel Verification") }}</UiButton>

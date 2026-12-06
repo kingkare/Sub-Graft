@@ -788,40 +788,329 @@ function hasUriLines(decoded) {
   return PROXY_URI_RE.test(decoded);
 }
 
+function hasYamlAnchorOrMerge(text) {
+  const unquoted = text.replace(
+    /"(?:\\.|[^"\\\n])*"|'(?:''|[^'\n])*'|(?:^|[ \t])#[^\n]*/gm,
+    (match) => (match.trimStart().startsWith('#') ? '' : '""'),
+  );
+  return /(?:^|[\s,{[\]])(?:[&*][^\s,[\]{}]+|<<\s*:)/.test(unquoted);
+}
+
+export function extractClashProxiesYaml(text) {
+  if (typeof text !== 'string' || !text) return null;
+  const normalized = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const lines = normalized.split(/\r?\n/);
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^proxies\s*:/.test(lines[i])) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return null;
+  const rest = lines[start]
+    .replace(/^proxies\s*:\s*/, '')
+    .replace(/(?:^|[ \t])#.*$/, '')
+    .trim();
+  let end = start + 1;
+  if (!rest) {
+    while (end < lines.length) {
+      const line = lines[end];
+      if (line.length) {
+        if (/^(?:---|\.\.\.)(?:\s|$)/.test(line)) break;
+        if (/^[^-\s#]/.test(line)) break;
+      }
+      end++;
+    }
+  } else if (rest.startsWith('[') && !rest.endsWith(']')) {
+    while (end < lines.length) {
+      const line = lines[end];
+      if (line.length) {
+        if (/^(?:---|\.\.\.)(?:\s|$)/.test(line)) break;
+        if (/^[A-Za-z0-9_'"][^:]*:/.test(line)) break;
+      }
+      end++;
+    }
+  }
+  const slice = lines.slice(start, end).join('\n');
+  if (hasYamlAnchorOrMerge(slice)) return null;
+  return slice;
+}
+
+const UNSAFE_FLOW_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const AMBIGUOUS_YAML_SCALAR_RE = /^(?:(?:y|yes|n|no|on|off|true|false|null|~|\.(?:inf|nan)|-0)$|\+|[+-]?(?:0[0-9xob]|[0-9]+(?:\.[0-9]*)?[eE]|[0-9]+:[0-9]))/i;
+
+function parseFlowProxyLine(str) {
+  let i = 0;
+  const len = str.length;
+  const skipWs = () => { while (i < len && (str[i] === ' ' || str[i] === '\t')) i++; };
+
+  function parseDoubleQuoted() {
+    const start = i++;
+    while (i < len) {
+      const ch = str[i++];
+      if (ch === '\\') {
+        if (i >= len) return null;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        try { return { ok: true, value: JSON.parse(str.slice(start, i)) }; } catch { return null; }
+      }
+    }
+    return null;
+  }
+
+  function parseSingleQuoted() {
+    i++;
+    let out = '';
+    while (i < len) {
+      const ch = str[i++];
+      if (ch === "'") {
+        if (str[i] === "'") { out += "'"; i++; continue; }
+        return { ok: true, value: out };
+      }
+      out += ch;
+    }
+    return null;
+  }
+
+  function parsePlain(stopChars) {
+    const start = i;
+    while (i < len) {
+      const ch = str[i];
+      if (ch === ':') {
+        const next = str[i + 1];
+        const boundary = i + 1 >= len || next === ' ' || next === '\t' || next === ',' || next === '}' || next === ']';
+        if (boundary) {
+          if (stopChars.includes(':')) break;
+          return null;
+        }
+        i++;
+        continue;
+      }
+      if (stopChars.includes(ch)) break;
+      if (ch === '#' && i > start && (str[i - 1] === ' ' || str[i - 1] === '\t')) return null;
+      if (ch === '"' || ch === "'" || ch === '{' || ch === '}' || ch === '[' || ch === ']') return null;
+      i++;
+    }
+    const raw = str.slice(start, i).trim();
+    if (!raw) return null;
+    if (/^[&*!|>%@`?\-\s]/.test(raw) && !/^-[0-9]/.test(raw)) return null;
+    if (raw === 'true') return { ok: true, value: true };
+    if (raw === 'false') return { ok: true, value: false };
+    if (raw === 'null' || raw === '~') return { ok: true, value: null };
+    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw) && raw !== '-0') {
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return null;
+      if (raw.includes('.') || Number.isSafeInteger(num)) return { ok: true, value: num };
+      return null;
+    }
+    if (AMBIGUOUS_YAML_SCALAR_RE.test(raw)) return null;
+    return { ok: true, value: raw };
+  }
+
+  function parseValue(depth) {
+    if (depth > 8) return null;
+    skipWs();
+    if (i >= len) return null;
+    const ch = str[i];
+    if (ch === '"') return parseDoubleQuoted();
+    if (ch === "'") return parseSingleQuoted();
+    if (ch === '{') return parseMap(depth + 1);
+    if (ch === '[') return parseSeq(depth + 1);
+    return parsePlain(',}]');
+  }
+
+  function parseSeq(depth) {
+    i++;
+    const arr = [];
+    skipWs();
+    if (str[i] === ']') { i++; return { ok: true, value: arr }; }
+    while (i < len) {
+      const item = parseValue(depth);
+      if (!item) return null;
+      arr.push(item.value);
+      skipWs();
+      if (str[i] === ',') {
+        i++;
+        skipWs();
+        if (str[i] === ']') { i++; return { ok: true, value: arr }; }
+        continue;
+      }
+      if (str[i] === ']') { i++; return { ok: true, value: arr }; }
+      return null;
+    }
+    return null;
+  }
+
+  function parseMap(depth) {
+    i++;
+    const obj = {};
+    skipWs();
+    if (str[i] === '}') { i++; return { ok: true, value: obj }; }
+    while (i < len) {
+      skipWs();
+      let keyRes;
+      if (str[i] === '"') keyRes = parseDoubleQuoted();
+      else if (str[i] === "'") keyRes = parseSingleQuoted();
+      else keyRes = parsePlain(':,}]');
+      if (!keyRes || typeof keyRes.value !== 'string' || !keyRes.value || UNSAFE_FLOW_KEYS.has(keyRes.value) || keyRes.value === '<<') {
+        return null;
+      }
+      skipWs();
+      if (str[i] !== ':') return null;
+      i++;
+      const valRes = parseValue(depth);
+      if (!valRes) return null;
+      if (Object.hasOwn(obj, keyRes.value)) return null;
+      obj[keyRes.value] = valRes.value;
+      skipWs();
+      if (str[i] === ',') {
+        i++;
+        skipWs();
+        if (str[i] === '}') { i++; return { ok: true, value: obj }; }
+        continue;
+      }
+      if (str[i] === '}') { i++; return { ok: true, value: obj }; }
+      return null;
+    }
+    return null;
+  }
+
+  skipWs();
+  if (str[i] !== '{') return null;
+  const res = parseMap(0);
+  if (!res) return null;
+  skipWs();
+  if (i !== len) return null;
+  return res.value;
+}
+
+function parseFastClashProxies(slice) {
+  const lines = slice.split(/\r?\n/);
+  const first = lines[0]?.replace(/^proxies\s*:\s*/, '').replace(/(?:^|[ \t])#.*$/, '').trim();
+  if (first) return null;
+  const nodes = [];
+  let allJson = true;
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!trimmed.startsWith('-')) return null;
+    const item = trimmed.slice(1).trim();
+    if (!item.startsWith('{') || !item.endsWith('}')) return null;
+    let parsed = null;
+    if (allJson) {
+      try {
+        parsed = JSON.parse(item);
+      } catch {
+        allJson = false;
+      }
+    }
+    if (!parsed) {
+      parsed = parseFlowProxyLine(item);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.name || !parsed.type || !parsed.server) {
+      return null;
+    }
+    nodes.push(parsed);
+  }
+  return nodes.length ? { nodes, fastJson: allJson } : null;
+}
+
+function parseClashNodesFromSlice(slice) {
+  const fast = parseFastClashProxies(slice);
+  if (fast) return fast;
+  return { nodes: parseNodes(slice, 'clash'), fastJson: false };
+}
+
+function mayBeBareClashYaml(decoded) {
+  if (INI_SECTION_RE.test(decoded)) return false;
+  const trimmed = decoded.trimStart();
+  if (!trimmed || trimmed.startsWith('{')) return false;
+  if (trimmed.startsWith('-')) return true;
+  return /(?:^|\n)\s*type\s*:/i.test(decoded) && /(?:^|\n)\s*server\s*:/i.test(decoded);
+}
+
+function parseClashWithSubStore(clashNodes, parse, fallbackYaml, canUseNdjson = true) {
+  if (canUseNdjson && clashNodes.length) {
+    try {
+      const ndjson = clashNodes.map((n) => JSON.stringify(n)).join('\n');
+      const parsed = parse(ndjson);
+      if (parsed?.length) return parsed;
+    } catch {}
+  }
+  if (fallbackYaml) {
+    try {
+      const parsed = parse(fallbackYaml);
+      if (parsed?.length) return parsed;
+    } catch {}
+  }
+  return null;
+}
+
 function parseSubStoreInput(decoded, parse) {
   const hasUri = hasUriLines(decoded);
+  let directClashNodes = null;
   if (!hasUri) {
-    // Wrap bare Clash proxy YAML arrays or single proxy objects under `proxies:`
-    // so Sub-Store does not misparse them with its line-based fallback parser.
-    try {
-      const yaml = YAML.parse(decoded);
-      const bare = Array.isArray(yaml)
-        ? yaml
-        : yaml && typeof yaml === 'object' && !yaml.proxies && yaml.name && yaml.type && yaml.server
-          ? [yaml]
-          : null;
-      if (bare?.length && bare.every((n) => n && typeof n === 'object' && n.name && n.type && n.server)) {
-        const parsed = parse(YAML.stringify({ proxies: bare }));
-        if (parsed?.length) return { parsed, sourceCount: bare.length };
-      }
-    } catch {}
+    const clashSlice = extractClashProxiesYaml(decoded);
+    if (clashSlice) {
+      try {
+        const { nodes: clashNodes, fastJson } = parseClashNodesFromSlice(clashSlice);
+        directClashNodes = clashNodes;
+        const canUseNdjson = fastJson || !clashSlice.includes('short-id');
+        const parsed = parseClashWithSubStore(clashNodes, parse, clashSlice, canUseNdjson);
+        if (parsed?.length) {
+          return {
+            parsed,
+            sourceCount: Math.max(parsed.length, clashNodes.length),
+            clashNodes,
+          };
+        }
+      } catch {}
+    } else if (mayBeBareClashYaml(decoded)) {
+      // Wrap bare Clash proxy YAML arrays or single proxy objects under `proxies:`
+      // so Sub-Store does not misparse them with its line-based fallback parser.
+      try {
+        const yaml = YAML.parse(decoded);
+        const bare = Array.isArray(yaml)
+          ? yaml
+          : yaml && typeof yaml === 'object' && !yaml.proxies && yaml.name && yaml.type && yaml.server
+            ? [yaml]
+            : null;
+        if (bare?.length && bare.every((n) => n && typeof n === 'object' && n.name && n.type && n.server)) {
+          directClashNodes = bare;
+          const canUseNdjson = !decoded.includes('short-id');
+          const parsed = parseClashWithSubStore(
+            bare,
+            parse,
+            canUseNdjson ? null : YAML.stringify({ proxies: bare }),
+            canUseNdjson,
+          );
+          if (parsed?.length) {
+            return { parsed, sourceCount: Math.max(parsed.length, bare.length), clashNodes: bare };
+          }
+        }
+      } catch {}
+    }
   }
   try {
     const parsed = parse(normalizeHysteriaUriLines(decoded));
-    if (parsed?.length) return { parsed, sourceCount: parsed.length };
+    if (parsed?.length) return { parsed, sourceCount: parsed.length, clashNodes: directClashNodes };
   } catch {}
   if (!hasUri) {
     for (const toClash of [singboxJsonToClash, xrayJsonToClash]) {
       try {
         const { proxies, sourceCount } = toClash(decoded);
         if (proxies.length) {
-          const parsed = parse(YAML.stringify({ proxies }));
-          if (parsed?.length) return { parsed, sourceCount };
+          const parsed = parseClashWithSubStore(proxies, parse, null, true)
+            || parse(YAML.stringify({ proxies }));
+          if (parsed?.length) return { parsed, sourceCount, clashNodes: null };
         }
       } catch {}
     }
   }
-  return { parsed: null, sourceCount: 0 };
+  return { parsed: null, sourceCount: directClashNodes?.length || 0, clashNodes: directClashNodes };
 }
 
 function isInlineEchConfig(value) {
@@ -909,26 +1198,48 @@ export async function parseUpstream(text, client, utilities = defaultUtilities) 
   const decoded = decodeSubscription(text.trim());
   const hasUri = hasUriLines(decoded);
   if (!hasUri && isObjectConfig(client)) {
+    if (client === 'clash') {
+      const clashSlice = extractClashProxiesYaml(decoded);
+      if (clashSlice) {
+        try {
+          return { nodes: parseClashNodesFromSlice(clashSlice).nodes, warnings: [] };
+        } catch {}
+      }
+    }
     try {
       return { nodes: parseNodes(decoded, client), warnings: [] };
     } catch {}
   }
   const { parse, produce } = await utilities();
-  const { parsed, sourceCount } = parseSubStoreInput(decoded, parse);
-  return convertParsedForClient(decoded, client, parsed, produce, { allowRawIniFallback: true, sourceCount });
+  const { parsed, sourceCount, clashNodes } = parseSubStoreInput(decoded, parse);
+  return convertParsedForClient(decoded, client, parsed, produce, {
+    allowRawIniFallback: true,
+    sourceCount,
+    clashNodes,
+  });
 }
 
 function parseByInputFormat(trimmed, inputFormat, parse) {
   if (inputFormat === "auto") {
     const decoded = decodeSubscription(trimmed);
-    const { parsed, sourceCount } = parseSubStoreInput(decoded, parse);
-    return { decoded, parsed, sourceCount, nativeByClient: null };
+    const { parsed, sourceCount, clashNodes } = parseSubStoreInput(decoded, parse);
+    return {
+      decoded,
+      parsed,
+      sourceCount,
+      nativeByClient: clashNodes ? { clash: { nodes: clashNodes, warnings: [] } } : null,
+    };
   }
   if (inputFormat === "base64") {
     const decoded = decodeStrictBase64(trimmed);
-    const { parsed, sourceCount } = parseSubStoreInput(decoded, parse);
+    const { parsed, sourceCount, clashNodes } = parseSubStoreInput(decoded, parse);
     if (!parsed?.length) throw Error("Base64 内容未解析到有效节点");
-    return { decoded, parsed, sourceCount, nativeByClient: null };
+    return {
+      decoded,
+      parsed,
+      sourceCount,
+      nativeByClient: clashNodes ? { clash: { nodes: clashNodes, warnings: [] } } : null,
+    };
   }
   if (inputFormat === "uri") {
     if (!/^[a-z][\w+.-]*:\/\//im.test(trimmed)) {
@@ -942,12 +1253,22 @@ function parseByInputFormat(trimmed, inputFormat, parse) {
     return { decoded: trimmed, parsed, sourceCount: parsed.length, nativeByClient: null };
   }
   // Specific client native format
-  const nativeNodes = parseNodes(trimmed, inputFormat);
+  const clashSlice = inputFormat === "clash" ? extractClashProxiesYaml(trimmed) : null;
+  const clashParsed = clashSlice ? (() => {
+    try { return parseClashNodesFromSlice(clashSlice); } catch { return null; }
+  })() : null;
+  const nativeNodes = clashParsed ? clashParsed.nodes : parseNodes(trimmed, inputFormat);
   let parsed = null;
   let sourceCount = nativeNodes.length;
   if (inputFormat === "clash") {
     try {
-      parsed = parse(YAML.stringify({ proxies: nativeNodes }));
+      const canUseNdjson = Boolean(clashParsed?.fastJson) || !trimmed.includes("short-id");
+      parsed = parseClashWithSubStore(
+        nativeNodes,
+        parse,
+        clashSlice || YAML.stringify({ proxies: nativeNodes }),
+        canUseNdjson,
+      );
     } catch {}
   } else if (inputFormat === "singbox") {
     try {

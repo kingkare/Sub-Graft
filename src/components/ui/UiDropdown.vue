@@ -27,7 +27,7 @@ defineExpose({ open: visible, toggle, close });
 </script>
 
 <template>
-  <div ref="wrapRef" class="inline-flex">
+  <div ref="wrapRef" class="inline-flex max-w-full">
     <slot name="trigger" :open="open && visible" :toggle="toggle" :close="close" />
     <div
       v-if="open"
@@ -41,7 +41,7 @@ defineExpose({ open: visible, toggle, close });
       <div
         ref="scrollRef"
         role="menu"
-        class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5"
+        class="min-h-0 flex-auto max-h-[calc(var(--subgraft-popover-max-h,360px)-2px)] overflow-y-auto overscroll-contain p-1.5"
       >
         <slot name="menu" :close="close" />
       </div>

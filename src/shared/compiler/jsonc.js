@@ -101,7 +101,13 @@ export function stringifyJsonWithComments(
     }
   };
 
+  const isJsonUnserializable = (v) =>
+    v === undefined || typeof v === "function" || typeof v === "symbol";
+
   function renderNode(value, path, indent) {
+    if (value && typeof value === "object" && typeof value.toJSON === "function") {
+      value = value.toJSON();
+    }
     if (value === null || typeof value !== "object") {
       return JSON.stringify(value);
     }
@@ -110,13 +116,18 @@ export function stringifyJsonWithComments(
     const pathKey = path.join(".");
 
     if (Array.isArray(value)) {
+      const renderArrayItem = (item, idx) => {
+        if (isJsonUnserializable(item)) return "null";
+        const rendered = renderNode(item, [...path, idx], indent + 2);
+        return rendered === undefined ? "null" : rendered;
+      };
       const slotMap = comments.arrays.get(pathKey);
       if (!slotMap || !slotMap.size) {
         if (!value.length) return "[]";
         const items = value.map(
           (item, idx) =>
             childPad +
-            renderNode(item, [...path, idx], indent + 2) +
+            renderArrayItem(item, idx) +
             (idx < value.length - 1 ? "," : ""),
         );
         return "[\n" + items.join("\n") + "\n" + pad + "]";
@@ -129,7 +140,7 @@ export function stringifyJsonWithComments(
           }
         }
         if (idx < value.length) {
-          const rendered = renderNode(value[idx], [...path, idx], indent + 2);
+          const rendered = renderArrayItem(value[idx], idx);
           linesOut.push(
             childPad + rendered + (idx < value.length - 1 ? "," : ""),
           );
@@ -143,7 +154,7 @@ export function stringifyJsonWithComments(
       return "[\n" + linesOut.join("\n") + "\n" + pad + "]";
     }
 
-    const entries = Object.entries(value).filter(([, v]) => v !== undefined);
+    const entries = Object.entries(value).filter(([, v]) => !isJsonUnserializable(v));
     const mapBlocks = comments.maps.get(pathKey) || [];
     const trailingBlocks =
       path.length === 0 ? [...mapBlocks, ...leftoverExtBlocks] : mapBlocks;

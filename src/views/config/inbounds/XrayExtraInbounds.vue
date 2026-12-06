@@ -35,12 +35,6 @@ const extraAddPos = computed(() => {
   return store.addPosition("extraInbounds", len, len);
 });
 
-const extraEntries = computed(() =>
-  withAddRow(c.value.extraInbounds || [], extraAddPos.value, (item, idx) =>
-    item.type === "custom" ? `custom:${item.id ?? idx}` : item.id ?? idx,
-  ),
-);
-
 function isServerInbound(item) {
   return XRAY_SERVER_INBOUND_PROTOCOLS.has(item?.type);
 }
@@ -59,13 +53,35 @@ function entryPreview(item) {
     return sec && sec !== "none" ? `${addr} · ${sec}` : addr;
   }
   const transport = item.transport || "raw";
-  let sec = item.security || "none";
-  if (sec === "reality" && (transport === "ws" || transport === "httpupgrade")) {
-    sec = "tls";
-  }
+  const sec = item.security || "none";
   const stream = sec && sec !== "none" ? `${transport} + ${sec}` : transport;
   return `${addr} · ${stream}`;
 }
+
+const extraEntries = computed(() =>
+  withAddRow(c.value.extraInbounds || [], extraAddPos.value, (item, idx) =>
+    item.type === "custom" ? `custom:${item.id ?? idx}` : item.id ?? idx,
+  ).map((entry) => {
+    if (entry.isAdd) return entry;
+    const item = entry.item;
+    const enabled = isEntryEnabled(c.value, "extraInbounds", item, entry.idx);
+    if (item.type === "custom") {
+      return {
+        ...entry,
+        enabled,
+        displayName: fragmentDisplayName(item, locale.value),
+      };
+    }
+    return {
+      ...entry,
+      enabled,
+      isServer: isServerInbound(item),
+      displayName: String(item.tag || "").trim() || `${item.type}-in`,
+      typeBadge: entryTypeBadge(item),
+      preview: entryPreview(item),
+    };
+  }),
+);
 
 async function importCustomXrayInbound() {
   const text = await readUpload(".json,.txt");
@@ -105,9 +121,9 @@ async function importCustomXrayInbound() {
             kind="extraInbounds"
             :item="entry.item"
             :index="entry.idx"
-            :name="fragmentDisplayName(entry.item, locale)"
+            :name="entry.displayName"
             type-badge="JSON"
-            :enabled="isEntryEnabled(c, 'extraInbounds', entry.item, entry.idx)"
+            :enabled="entry.enabled"
             sort-zone="extraInbounds"
             format="json"
             scope="inbound"
@@ -124,16 +140,16 @@ async function importCustomXrayInbound() {
             v-else
             kind="extraInbounds"
             :item-id="entry.item.id ?? entry.idx"
-            :name="String(entry.item.tag || '').trim() || `${entry.item.type}-in`"
-            :type-badge="entryTypeBadge(entry.item)"
-            :preview="entryPreview(entry.item)"
-            :disabled="!isEntryEnabled(c, 'extraInbounds', entry.item, entry.idx)"
+            :name="entry.displayName"
+            :type-badge="entry.typeBadge"
+            :preview="entry.preview"
+            :disabled="!entry.enabled"
             sort-zone="extraInbounds"
             :sort-index="entry.idx"
           >
             <template #controls>
               <UiSwitch
-                :model-value="isEntryEnabled(c, 'extraInbounds', entry.item, entry.idx)"
+                :model-value="entry.enabled"
                 :label="t('启用入站', 'Enable inbound')"
                 @update:model-value="store.toggleItemEnabled('extraInbounds', entry.item, entry.idx, $event)"
               />
@@ -143,7 +159,7 @@ async function importCustomXrayInbound() {
             </template>
 
             <XrayServerInboundFields
-              v-if="isServerInbound(entry.item)"
+              v-if="entry.isServer"
               :item="entry.item"
             />
 

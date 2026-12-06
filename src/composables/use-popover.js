@@ -38,9 +38,20 @@ export function usePopover({
     const dir = resolve(direction);
     const al = resolve(align);
     const minW = resolve(minWidth);
-    const maxViewportWidth = Math.max(0, window.innerWidth - pad * 2);
-    const spaceBelow = window.innerHeight - rect.bottom - gap - pad;
-    const spaceAbove = rect.top - gap - pad;
+    const vv = window.visualViewport;
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+    const visibleTop = vv ? Math.max(0, vv.offsetTop) : 0;
+    const visibleBottom = vv
+      ? Math.min(viewportHeight, vv.offsetTop + vv.height)
+      : viewportHeight;
+    const visibleLeft = vv ? Math.max(0, vv.offsetLeft) : 0;
+    const visibleRight = vv
+      ? Math.min(viewportWidth, vv.offsetLeft + vv.width)
+      : viewportWidth;
+    const maxViewportWidth = Math.max(0, visibleRight - visibleLeft - pad * 2);
+    const spaceBelow = Math.max(0, visibleBottom - rect.bottom - gap - pad);
+    const spaceAbove = Math.max(0, rect.top - visibleTop - gap - pad);
     const openAbove =
       dir === "up" ||
       (dir === "auto" && spaceBelow < flipThreshold && spaceAbove > spaceBelow);
@@ -54,18 +65,41 @@ export function usePopover({
         : width;
     const rawLeft = al === "right" ? rect.right - actualWidth : rect.left;
     const left = Math.max(
-      pad,
-      Math.min(rawLeft, window.innerWidth - actualWidth - pad),
+      visibleLeft + pad,
+      Math.min(rawLeft, visibleRight - actualWidth - pad),
+    );
+    const availableSpace = openAbove ? spaceAbove : spaceBelow;
+    const maxUsableHeight = Math.max(0, visibleBottom - visibleTop - pad * 2);
+    const computedMaxHeight = Math.max(
+      0,
+      Math.round(
+        Math.min(
+          maxHeight,
+          maxUsableHeight,
+          Math.max(Math.min(minHeight, maxUsableHeight), availableSpace),
+        ),
+      ),
+    );
+    const topPos = Math.min(
+      rect.bottom + gap,
+      Math.max(visibleTop + pad, visibleBottom - computedMaxHeight - pad),
+    );
+    const minBottom = Math.max(pad, viewportHeight - visibleBottom + pad);
+    const maxBottom = Math.max(minBottom, viewportHeight - visibleTop - computedMaxHeight - pad);
+    const bottomPos = Math.max(
+      minBottom,
+      Math.min(viewportHeight - rect.top + gap, maxBottom),
     );
     placement.value = openAbove ? "top" : "bottom";
     menuStyle.value = {
       left: `${left}px`,
       [widthKey]: `${width}px`,
-      maxHeight: `${Math.min(maxHeight, Math.max(minHeight, openAbove ? spaceAbove : spaceBelow))}px`,
+      maxHeight: `${computedMaxHeight}px`,
+      "--subgraft-popover-max-h": `${computedMaxHeight}px`,
       transformOrigin: `${openAbove ? "bottom" : "top"} ${al === "right" ? "right" : "left"}`,
       ...(openAbove
-        ? { bottom: `${window.innerHeight - rect.top + gap}px` }
-        : { top: `${rect.bottom + gap}px` }),
+        ? { bottom: `${bottomPos}px` }
+        : { top: `${topPos}px` }),
     };
   }
 
@@ -128,6 +162,8 @@ export function usePopover({
       capture: true,
       passive: true,
     });
+    window.visualViewport?.addEventListener("resize", onViewportChange);
+    window.visualViewport?.addEventListener("scroll", onViewportChange);
   }
 
   function unbindWindowListeners() {
@@ -137,6 +173,8 @@ export function usePopover({
     window.removeEventListener("keydown", onWindowKeydown, true);
     window.removeEventListener("resize", onViewportChange);
     window.removeEventListener("scroll", onViewportChange, true);
+    window.visualViewport?.removeEventListener("resize", onViewportChange);
+    window.visualViewport?.removeEventListener("scroll", onViewportChange);
   }
 
   function close(immediate = false) {

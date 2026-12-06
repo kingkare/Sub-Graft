@@ -8,7 +8,7 @@ import {
   ruleTypeField,
   singboxRuleAction,
 } from "@/shared/model.js";
-import { ruleDisplayName, withAddRow } from "@/utils/format-label.js";
+import { customRuleMeta, ruleDisplayName, withAddRow } from "@/utils/format-label.js";
 import { isRemoteFragment } from "@/utils/remote.js";
 import { readUpload } from "@/utils/backup.js";
 import { resolverOptions as getResolverOptions } from "@/utils/singbox-options.js";
@@ -66,12 +66,33 @@ function ruleActionValue(rule) {
   return "";
 }
 
+function allRuleSummary(r) {
+  const act = ruleAction(r);
+  if (act === "sniff") {
+    return [String(r.sniffer || "").replace(/\s+/g, ", "), r.actionTimeout]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (act === "resolve") {
+    return [r.resolveServer, r.resolveStrategy].filter(Boolean).join(" · ");
+  }
+  if (act === "reject") {
+    return r.rejectMethod && r.rejectMethod !== "default" ? r.rejectMethod : "";
+  }
+  if (act === "route-options") {
+    return [r.overrideAddress, r.overridePort, r.networkStrategy]
+      .filter((x) => x !== "" && x !== undefined && x !== null)
+      .join(" · ");
+  }
+  return "";
+}
+
 function ruleSummary(r, enabled, displayName) {
   let val =
     r.type === "ruleset"
       ? r.sources.map((f) => f.tag || f.name || f.path).join(", ")
       : r.type === "all"
-        ? ""
+        ? allRuleSummary(r)
         : r.values || JSON.stringify(r.nativeRule || {});
   val = String(val).replace(/\s+/g, " ").trim();
   const content = val === displayName ? "" : val;
@@ -92,7 +113,22 @@ const ruleEntries = computed(() =>
     const displayName = ruleDisplayName(r, client.value, "rules", locale.value);
     const typeField = ruleTypeField(r.type, client.value);
     if (r.type === "custom") {
-      return { ...entry, enabled, displayName, typeField };
+      const meta = customRuleMeta(r, client.value, "rules", locale.value);
+      const content = meta.preview && meta.preview !== displayName ? meta.preview : "";
+      const disabledText = t("已停用", "Disabled");
+      const summary = !enabled
+        ? content
+          ? `${content} · ${disabledText}`
+          : disabledText
+        : content;
+      return {
+        ...entry,
+        enabled,
+        displayName,
+        typeField,
+        summary,
+        targetBadge: meta.targetBadge,
+      };
     }
     const action = client.value === "singbox" ? ruleAction(r) : "";
     const actionValue = client.value === "singbox" ? ruleActionValue(r) : "";
@@ -184,6 +220,8 @@ async function importRuleFragment() {
                 :index="entry.idx"
                 :name="entry.displayName"
                 :type-badge="entry.typeField"
+                :preview="entry.summary"
+                :target-badge="entry.targetBadge"
                 :enabled="entry.enabled"
                 sort-zone="rules"
                 :format="CLIENTS[client].ext"

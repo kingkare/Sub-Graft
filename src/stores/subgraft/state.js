@@ -176,7 +176,6 @@ export function createSubGraftState() {
     // Preview & compilation state
     compileResult: null,
     compileBusy: false,
-    committedPreview: undefined,
     previewDraft: "",
     previewVerified: "",
     previewEdited: false,

@@ -668,7 +668,7 @@ export function xrayConfig(
 
   const rawNodes = Array.isArray(config.nodes) ? config.nodes : [];
   const nodes = rawNodes.map((node) => {
-    const { _native, _subId, _subIds, ...item } = structuredClone(node);
+    const { _native, _subId, _subIds, ...item } = node;
     if (
       o.muxEnabled &&
       !item.mux &&

@@ -18,11 +18,13 @@ import {
 import { iniRemoteSubscriptions, remoteNodeFilter } from "../compiler/ios.js";
 import {
   boolVal,
+  createEntryMatcher,
   iniKV,
   iniSectionLookup,
   intVal,
   preserveOmittedGroups,
   syncGroupMembers,
+  syncTextLineEntries,
 } from "./helpers.js";
 
 function splitIniCsv(text) {
@@ -269,7 +271,7 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
         else if (/^server\s*=/i.test(l)) servers.push(l.split("=").slice(1).join("=").trim());
         else policies.push(l);
       }
-      d.servers = servers.join("\n");
+      d.servers = syncTextLineEntries(c, "dns.textServers:dns.servers", d.servers, servers.join("\n"));
       d.doh = dohList.join("\n");
       d.doq = doqList.join("\n");
       d.policies = policies.join("\n");
@@ -282,13 +284,23 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
       const genLines = iniSectionLookup(parsed, "General");
       if (genLines) {
         const kv = iniKV(genLines);
-        d.servers = kv.has("dns-server") ? String(kv.get("dns-server")) : "";
+        d.servers = syncTextLineEntries(
+          c,
+          "dns.textServers:dns.servers",
+          d.servers,
+          kv.has("dns-server") ? String(kv.get("dns-server")) : "",
+        );
         if (client === "loon") {
           if (kv.has("ip-mode")) d.ipMode = String(kv.get("ip-mode"));
           d.doh = kv.get("doh-server") || "";
           d.doq = kv.get("doq-server") || "";
         } else {
-          d.fallback = kv.get("fallback-dns-server") || "";
+          d.fallback = syncTextLineEntries(
+            c,
+            "dns.textServers:dns.fallback",
+            d.fallback,
+            kv.get("fallback-dns-server") || "",
+          );
           d.dnsFallbackSystem = boolVal(kv.get("dns-fallback-system"), false);
           d.dnsDirectSystem = boolVal(kv.get("dns-direct-system"), false);
           d.dnsDirectFallbackProxy = boolVal(kv.get("dns-direct-fallback-proxy"), false);
@@ -304,7 +316,7 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
     const mitmLines = iniSectionLookup(parsed, "MitM", "MITM", "mitm");
     if (!mitmLines || !mitmLines.length) {
       m.enabled = false;
-      m.hostname = "";
+      m.hostname = syncTextLineEntries(c, "mitm.hostnames", m.hostname, "");
       m.h2 = false;
       m.skipCertVerify = false;
       m.p12 = "";
@@ -322,13 +334,14 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
       m.passphrase = kv.has("ca-passphrase") || kv.has("passphrase")
         ? String(kv.get("ca-passphrase") ?? kv.get("passphrase") ?? "")
         : "";
-      m.hostname = kv.has("hostname")
+      const parsedHostname = kv.has("hostname")
         ? String(kv.get("hostname"))
             .split(",")
             .map((x) => x.trim())
             .filter(Boolean)
             .join("\n")
         : "";
+      m.hostname = syncTextLineEntries(c, "mitm.hostnames", m.hostname, parsedHostname);
       if (client === "quantumultx" && !kv.has("enable")) {
         m.enabled = Boolean(m.hostname || m.p12 || m.passphrase || m.skipCertVerify);
       } else {
@@ -341,6 +354,13 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
         .filter((name) => name.toLowerCase() !== "mitm")
         .map((name) => name.toLowerCase()),
     );
+    const mitmMatcher = createEntryMatcher(c, "extensions:mitm", c.nativeExtensionEntries?.mitm || []);
+    const normalizeMitmValues = (text) =>
+      String(text || "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .join("\n");
     const entries = [];
     for (const [secName, secLines] of Object.entries(parsed || {})) {
       if (!mitmSectionNames.has(secName.toLowerCase())) continue;
@@ -353,22 +373,38 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
       if (remote || allTagged) {
         for (const line of cleanLines) {
           const tag = extractTagOption(line);
-          entries.push({
-            id: uid(),
-            name: tag || secName,
-            values: "[" + secName + "]\n" + line,
-            ...(remote ? { remote: true } : {}),
-          });
+          const values = "[" + secName + "]\n" + line;
+          const normVal = normalizeMitmValues(values);
+          const matched = mitmMatcher.take((x) => normalizeMitmValues(x.values) === normVal);
+          entries.push(
+            mitmMatcher.track(
+              {
+                id: matched?.item?.id || uid(),
+                name: tag || matched?.item?.name || secName,
+                values,
+                ...(remote ? { remote: true } : {}),
+              },
+              matched,
+            ),
+          );
         }
       } else {
-        entries.push({
-          id: uid(),
-          name: secName,
-          values: "[" + secName + "]\n" + cleanLines.join("\n"),
-        });
+        const values = "[" + secName + "]\n" + cleanLines.join("\n");
+        const normVal = normalizeMitmValues(values);
+        const matched = mitmMatcher.take((x) => normalizeMitmValues(x.values) === normVal);
+        entries.push(
+          mitmMatcher.track(
+            {
+              id: matched?.item?.id || uid(),
+              name: matched?.item?.name || secName,
+              values,
+            },
+            matched,
+          ),
+        );
       }
     }
-    (c.nativeExtensionEntries ??= {}).mitm = entries;
+    (c.nativeExtensionEntries ??= {}).mitm = mitmMatcher.preserveDisabled(entries);
     return;
   }
 
@@ -379,6 +415,7 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
         : iniSectionLookup(parsed, "Proxy Group");
     if (!groupLines) return;
     const prev = c.groups || [];
+    const groupMatcher = createEntryMatcher(c, "groups", prev);
     const { remoteProxies } = iniRemoteSubscriptions(
       subscriptions,
       client,
@@ -496,7 +533,8 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
       }
       if (!name) continue;
 
-      const existing = prev.find((x) => x.name === name);
+      const matched = groupMatcher.take((x) => x.name === name);
+      const existing = matched?.item;
       const existingSubs = groupIncludedSubscriptions(existing);
       const rawMembers = [];
       const sourceMeta = [];
@@ -622,23 +660,32 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
         }
       }
 
-      nextGroups.push({
-        id: existing?.id || uid(),
-        name,
-        type,
-        ...synced,
-        filter: finalFilter,
-        excludeFilter,
-        url,
-        interval,
-        ...(tolerance !== "" ? { tolerance } : {}),
-        ...(filterTag ? { filterTag } : {}),
-        ...(sourceMeta.length ? { sourceMeta } : {}),
-        ...(existing?.omitWhenEmpty ? { omitWhenEmpty: true } : {}),
-        ...(existing?.requireMembers ? { requireMembers: true } : {}),
-      });
+      nextGroups.push(
+        groupMatcher.track(
+          {
+            id: existing?.id || uid(),
+            name,
+            type,
+            ...synced,
+            filter: finalFilter,
+            excludeFilter,
+            url,
+            interval,
+            ...(tolerance !== "" ? { tolerance } : {}),
+            ...(filterTag ? { filterTag } : {}),
+            ...(sourceMeta.length ? { sourceMeta } : {}),
+            ...(existing?.omitWhenEmpty ? { omitWhenEmpty: true } : {}),
+            ...(existing?.requireMembers ? { requireMembers: true } : {}),
+          },
+          matched,
+        ),
+      );
     }
-    if (nextGroups.length) c.groups = preserveOmittedGroups(prev, nextGroups, options.baselineGroupNames);
+    if (nextGroups.length) {
+      c.groups = groupMatcher.preserveDisabled(
+        preserveOmittedGroups(prev, nextGroups, options.baselineGroupNames, c),
+      );
+    }
     return;
   }
 
@@ -647,15 +694,16 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
     const rawRemoteLines =
       client === "quantumultx"
         ? iniSectionLookup(parsed, "filter_remote")
-        : client === "loon"
-          ? iniSectionLookup(parsed, "Remote Rule")
-          : null;
+        : iniSectionLookup(parsed, "Remote Rule");
     const inlineLines = rawInlineLines || [];
     const remoteLines = rawRemoteLines || [];
 
+    const ruleMatcher = createEntryMatcher(c, "rules", c.rules || []);
+    const takeExisting = (predicate) => ruleMatcher.take(predicate);
+
     const remoteRules = [];
-    for (const raw of remoteLines) {
-      const s = String(raw || "").trim();
+    for (const rawLine of remoteLines) {
+      const s = String(rawLine || "").trim();
       if (!s || /^[#;]/.test(s)) continue;
       const parts = splitIniCsv(s);
       const url = parts[0];
@@ -697,18 +745,31 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
         ...(enabled === false ? { enabled: false } : {}),
         ...(sourceMeta.length ? { sourceMeta } : {}),
       });
-      remoteRules.push({
-        ...newRule(),
-        type: "ruleset",
-        name: source.tag,
-        policy: rulePolicy,
-        sources: [source],
-      });
+      const matchedEntry = takeExisting(
+        (r) =>
+          r.type === "ruleset" &&
+          (r.sources || []).length === 1 &&
+          r.sources[0]?.url === url,
+      );
+      const matched = matchedEntry?.item;
+      remoteRules.push(
+        ruleMatcher.track(
+          {
+            ...newRule(),
+            id: matched?.id || uid(),
+            type: "ruleset",
+            name: source.tag || matched?.name || "",
+            policy: rulePolicy,
+            sources: [source],
+          },
+          matchedEntry,
+        ),
+      );
     }
 
     const inlineRules = [];
-    for (const raw of inlineLines) {
-      const s = String(raw || "").trim();
+    for (const rawLine of inlineLines) {
+      const s = String(rawLine || "").trim();
       if (!s || /^[#;]/.test(s)) continue;
       const parts = splitIniCsv(s);
       const rawKind = (parts[0] || "").toUpperCase();
@@ -720,14 +781,27 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
       if (client === "shadowrocket" && rawKind === "RULE-SET" && parts.length >= 3 && /^https?:\/\//i.test(parts[1])) {
         const source = buildRuleSource(parts[1]);
         const noResolve = parts.slice(3).some((x) => x.toLowerCase() === "no-resolve");
-        inlineRules.push({
-          ...newRule(),
-          type: "ruleset",
-          name: source.tag,
-          policy: normalizeIniPolicy(client, parts[2]),
-          sources: [source],
-          ...(noResolve ? { noResolve: true } : {}),
-        });
+        const matchedEntry = takeExisting(
+          (r) =>
+            r.type === "ruleset" &&
+            (r.sources || []).length === 1 &&
+            r.sources[0]?.url === parts[1],
+        );
+        const matched = matchedEntry?.item;
+        inlineRules.push(
+          ruleMatcher.track(
+            {
+              ...newRule(),
+              id: matched?.id || uid(),
+              type: "ruleset",
+              name: matched?.name || source.tag,
+              policy: normalizeIniPolicy(client, parts[2]),
+              sources: [source],
+              ...(noResolve ? { noResolve: true } : {}),
+            },
+            matchedEntry,
+          ),
+        );
         continue;
       }
       const mapped = INI_RULE_KIND_MAP[rawKind];
@@ -746,29 +820,47 @@ export function syncIni(client, section, parsed, c, subscriptions = [], options 
             : client !== "quantumultx" && mapped === "geoip" && hasNoResolveFlag
               ? { noResolve: true }
               : {};
-        inlineRules.push({
-          ...newRule(),
-          name: parts[0] + " · " + parts[1],
-          type: mapped,
-          values: parts[1],
-          policy: normalizeIniPolicy(client, parts[2]),
-          ...noResolveProp,
-        });
+        const matchedEntry = takeExisting((r) => r.type === mapped && r.values === parts[1]);
+        const matched = matchedEntry?.item;
+        inlineRules.push(
+          ruleMatcher.track(
+            {
+              ...newRule(),
+              id: matched?.id || uid(),
+              name: matched?.name || (parts[0] + " · " + parts[1]),
+              type: mapped,
+              values: parts[1],
+              policy: normalizeIniPolicy(client, parts[2]),
+              ...noResolveProp,
+            },
+            matchedEntry,
+          ),
+        );
       } else {
-        inlineRules.push({
-          ...newRule(),
-          name: parts[0] || tx("自定义规则", "Custom Rule"),
-          type: "custom",
-          values: s,
-          policy: "DIRECT",
-        });
+        const matchedEntry = takeExisting((r) => r.type === "custom" && String(r.values || "").trim() === s);
+        const matched = matchedEntry?.item;
+        inlineRules.push(
+          ruleMatcher.track(
+            {
+              ...newRule(),
+              id: matched?.id || uid(),
+              name: matched?.name || parts[0] || tx("自定义规则", "Custom Rule"),
+              type: "custom",
+              values: s,
+              policy: matched?.policy || "DIRECT",
+            },
+            matchedEntry,
+          ),
+        );
       }
     }
 
     if (rawInlineLines !== null || rawRemoteLines !== null) {
-      c.rules = client === "quantumultx"
-        ? [...remoteRules, ...inlineRules]
-        : [...inlineRules, ...remoteRules];
+      c.rules = ruleMatcher.preserveDisabled(
+        client === "quantumultx"
+          ? [...remoteRules, ...inlineRules]
+          : [...inlineRules, ...remoteRules],
+      );
     }
   }
 }

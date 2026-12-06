@@ -33,6 +33,27 @@ const indicator = useSlidingIndicator(
   () => btnRefs.get(activeId.value) || null,
   () => [activeId.value, props.tabs.map(([id, label]) => `${id}:${label}`).join("|")],
 );
+
+function handleKeydown(event, idx) {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  const len = props.tabs.length;
+  if (!len) return;
+  let nextIdx = -1;
+  if (event.key === "ArrowRight") {
+    nextIdx = (idx + 1) % len;
+  } else if (event.key === "ArrowLeft") {
+    nextIdx = (idx + len - 1) % len;
+  } else if (event.key === "Home") {
+    nextIdx = 0;
+  } else if (event.key === "End") {
+    nextIdx = len - 1;
+  }
+  if (nextIdx < 0) return;
+  event.preventDefault();
+  const [nextId] = props.tabs[nextIdx];
+  emit("update:modelValue", nextId);
+  btnRefs.get(nextId)?.focus({ preventScroll: true });
+}
 </script>
 
 <template>
@@ -56,12 +77,13 @@ const indicator = useSlidingIndicator(
       />
 
       <button
-        v-for="[id, label] in tabs"
+        v-for="([id, label], idx) in tabs"
         :key="id"
         :ref="(el) => setBtnRef(id, el)"
         type="button"
         role="tab"
         :aria-selected="activeId === id"
+        :tabindex="activeId === id ? 0 : -1"
         :class="[
           'relative z-10 inline-flex min-h-7.5 items-center justify-center rounded-sm border-0 bg-transparent px-3 py-1 text-center text-sm whitespace-nowrap transition-colors duration-150 ease-subgraft',
           activeId === id
@@ -69,6 +91,7 @@ const indicator = useSlidingIndicator(
             : 'font-medium text-muted hover:text-ink-strong',
         ]"
         @click="emit('update:modelValue', id)"
+        @keydown="handleKeydown($event, idx)"
       >
         <span class="inline-flex items-center">
           <FormattedLabel :text="label" />

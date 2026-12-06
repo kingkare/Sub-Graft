@@ -5,7 +5,8 @@ import YAML from 'yaml';
 import {createPreset} from '../src/server/presets.mjs';
 import {compile,compileNodeRegex,compileSection,deepMerge,mergeNodes,parseNodes,sources,validateConfigText,validateConf,validateEditor,validateRuleSourceUrl,
   validatePublishedArtifact,
-  formatNodeFile,parseIni,parseJsonc,extractConfigSection} from '../src/shared/compiler.js';
+  formatDuration,formatIniRemoteProxyLine,formatNodeFile,parseIni,parseJsonc,extractConfigSection} from '../src/shared/compiler.js';
+import {addArrayComment,createDisabledComments,normalizeSingboxInboundNetwork,stringifyJsonWithComments} from '../src/shared/compiler/shared.js';
 import {CLIENTS,SUBSCRIPTION_ALL_ID,SUBSCRIPTION_MANUAL_ID,SENSITIVE_TEXT_RE,defaultClient,defaultRoutingPreset,groupIncludedSubscriptions,hasSensitiveText,isManualNode,newProject,newRule,publicTemplate,ruleTypeField,ruleTypeLabel,ruleTypesFor,stripNodeMeta,validateProject,stripSecrets,stripSensitiveObject,activeClientConfig,entryStateKey} from '../src/shared/model.js';
 import {syncSectionToConfig} from '../src/shared/section-sync.js';
 import {clashToXray} from '../src/shared/xray.js';
@@ -534,7 +535,7 @@ test('sing-box 1.15 omits removed block/dns outbounds, compiles ad blocking via 
   broken.inbounds[0].port=99999;
   const brokenRes=compile(broken,'singbox',{mode:'full'});
   const sections=new Set(brokenRes.errorDetails.map(d=>d.section));
-  assert.ok(sections.has('convert'));
+  assert.ok(sections.has('subscriptions'));
   assert.ok(sections.has('rules'));
   assert.ok(sections.has('dns'));
   assert.ok(sections.has('inbounds'));
@@ -2258,4 +2259,616 @@ test('audit regressions: Loon DNS override keeps General, omitted enabled rules 
   assert.equal(red.clients.xray.extraInbounds[0].masqueradeUrl, '');
   assert.equal(red.clients.xray.extraInbounds[0].masqueradeHeaders, 'X-Ok: 1');
   assert.deepEqual(validateEditor({ client: 'singbox', scope: 'outbound-extra', text: '' }).errors, []);
+});
+
+test("sing-box presets expose sniff, hijack-dns, logical rules, and resolve in rules without nativeRouteAnchors, and validateProject migrates legacy anchors", () => {
+  const sbRouting = createPreset("singbox", "routing");
+  assert.equal(sbRouting.nativeRouteAnchors, undefined);
+  assert.equal(sbRouting.rules.length, 32);
+  assert.equal(sbRouting.rules[0].type, "all");
+  assert.equal(sbRouting.rules[0].action, "sniff");
+  assert.equal(sbRouting.rules[1].type, "protocol");
+  assert.equal(sbRouting.rules[1].values, "dns");
+  assert.equal(sbRouting.rules[1].action, "hijack-dns");
+  assert.equal(sbRouting.rules[2].type, "custom");
+  assert.deepEqual(JSON.parse(sbRouting.rules[2].values), {
+    type: "logical",
+    mode: "and",
+    rules: [
+      { network: "icmp" },
+      { ip_cidr: ["172.18.0.1/30", "fdfe:dcba:9876::1/126"] },
+    ],
+    action: "reject",
+    method: "drop",
+  });
+  assert.ok(sbRouting.rules.some((r) => r.type === "all" && r.action === "resolve"));
+
+  // Toggling off the logical rule omits it from compiled output
+  sbRouting.rules[2].enabled = false;
+  const toggledOut = compile(sbRouting, "singbox", { mode: "template" });
+  assert.deepEqual(toggledOut.errors, []);
+  assert.equal(toggledOut.config.route.rules.some((r) => r.type === "logical"), false);
+
+  const sbSimple = createPreset("singbox", "simple");
+  assert.equal(sbSimple.nativeRouteAnchors, undefined);
+  assert.equal(sbSimple.rules.length, 13);
+  assert.equal(sbSimple.rules[0].type, "all");
+  assert.equal(sbSimple.rules[0].action, "sniff");
+  assert.equal(sbSimple.rules[1].action, "hijack-dns");
+  assert.ok(sbSimple.rules.some((r) => r.type === "all" && r.action === "resolve"));
+
+  // Legacy project with nativeRouteAnchors migrates cleanly into rules at exact positions
+  const legacy = newProject();
+  legacy.clients.singbox = createPreset("singbox", "simple");
+  legacy.clients.singbox.rules = legacy.clients.singbox.rules.filter(
+    (r) => !["sniff", "hijack-dns", "resolve"].includes(r.action),
+  );
+  legacy.clients.singbox.nativeRouteAnchors = [
+    { after: 0, rule: { action: "sniff" } },
+    { after: 0, rule: { protocol: "dns", action: "hijack-dns" } },
+    {
+      after: 0,
+      rule: {
+        type: "logical",
+        mode: "and",
+        rules: [{ network: "icmp" }, { ip_cidr: ["172.18.0.1/30", "fdfe:dcba:9876::1/126"] }],
+        action: "reject",
+        method: "drop",
+      },
+    },
+    { after: 8, rule: { action: "resolve" } },
+  ];
+  legacy.customTemplates = [
+    {
+      id: "legacy-tpl",
+      client: "singbox",
+      name: "Legacy SB",
+      config: structuredClone(legacy.clients.singbox),
+    },
+  ];
+  const migrated = validateProject(legacy);
+  assert.equal(migrated.clients.singbox.nativeRouteAnchors, undefined);
+  assert.equal(migrated.clients.singbox.rules[0].type, "all");
+  assert.equal(migrated.clients.singbox.rules[0].action, "sniff");
+  assert.equal(migrated.clients.singbox.rules[1].type, "protocol");
+  assert.equal(migrated.clients.singbox.rules[1].action, "hijack-dns");
+  assert.equal(migrated.clients.singbox.rules[2].type, "custom");
+  assert.equal(JSON.parse(migrated.clients.singbox.rules[2].values).type, "logical");
+  assert.equal(migrated.clients.singbox.rules[11].action, "resolve");
+  assert.equal(migrated.customTemplates[0].config.nativeRouteAnchors, undefined);
+  assert.equal(migrated.customTemplates[0].config.rules.length, 14);
+});
+
+test("cross-client section-sync never hides rules, endpoints, listeners, or unmanaged fields across sing-box, Xray, Clash, and iOS clients", () => {
+  // 1. sing-box route rules: logical, inbound+sniff, invert, ip_is_private, scalar protocol
+  const sb = createPreset("singbox", "routing");
+  const sbRouteSync = syncSectionToConfig(
+    "singbox",
+    "rules",
+    JSON.stringify({
+      route: {
+        final: "🟣 Default",
+        rules: [
+          { action: "sniff" },
+          { protocol: "dns", action: "hijack-dns" },
+          {
+            type: "logical",
+            mode: "and",
+            rules: [{ network: "icmp" }, { ip_cidr: ["172.18.0.1/30", "fdfe:dcba:9876::1/126"] }],
+            action: "reject",
+            method: "drop",
+          },
+          { inbound: ["tun-in"], action: "sniff" },
+          { domain_suffix: ["inv.example"], invert: true, outbound: "🟢 DIRECT" },
+          { ip_is_private: true, outbound: "🟢 DIRECT" },
+          { action: "resolve" },
+        ],
+        rule_set: [],
+        auto_detect_interface: true,
+        default_domain_resolver: "Alibaba-DoH",
+      },
+    }),
+    sb,
+    [],
+    { mode: "template" },
+  );
+  assert.deepEqual(sbRouteSync.errors, []);
+  assert.equal(sbRouteSync.exactMatch, true);
+  assert.equal(sbRouteSync.config.nativeRouteAnchors, undefined);
+  assert.deepEqual(
+    sbRouteSync.config.rules.map((r) => r.type),
+    ["all", "protocol", "custom", "custom", "custom", "custom", "all"],
+  );
+
+  // 2. sing-box DNS rules: strategy is preserved via custom, invert is visible via custom, scalar query_type matches
+  const sbDnsBase = createPreset("singbox", "simple");
+  const sbDnsOut = extractConfigSection(compile(sbDnsBase, "singbox", { mode: "template" }), "singbox", "dns").config;
+  sbDnsOut.dns.rules.unshift(
+    { domain_suffix: ["v4.example"], server: "Alibaba-DoH", strategy: "ipv4_only" },
+    { domain_suffix: ["inv.example"], invert: true, server: "System-DNS" },
+    { query_type: "HTTPS", action: "reject" },
+  );
+  const sbDnsSync = syncSectionToConfig("singbox", "dns", JSON.stringify(sbDnsOut), sbDnsBase, [], { mode: "template" });
+  assert.deepEqual(sbDnsSync.errors, []);
+  assert.equal(sbDnsSync.exactMatch, true);
+  assert.equal(sbDnsSync.config.dns.rules[0].type, "custom");
+  assert.equal(JSON.parse(sbDnsSync.config.dns.rules[0].values).strategy, "ipv4_only");
+  assert.equal(sbDnsSync.config.dns.rules[1].type, "custom");
+  assert.equal(sbDnsSync.config.dns.rules[2].type, "query_type");
+  assert.equal(sbDnsSync.config.dns.rules[2].values, "HTTPS");
+
+  // 3. sing-box static endpoints sync in groups and compile to out.endpoints
+  const sbGrpBase = createPreset("singbox", "simple");
+  const sbGrpObj = extractConfigSection(compile(sbGrpBase, "singbox", { mode: "template" }), "singbox", "groups").config;
+  sbGrpObj.endpoints = [
+    { type: "wireguard", tag: "wg-ep", address: ["10.0.0.2/32"], private_key: "priv", peers: [{ address: "1.2.3.4", port: 51820, public_key: "pub" }] },
+  ];
+  const sbGrpSync = syncSectionToConfig("singbox", "groups", JSON.stringify(sbGrpObj), sbGrpBase, [], { mode: "template" });
+  assert.deepEqual(sbGrpSync.errors, []);
+  assert.equal(sbGrpSync.exactMatch, true);
+  assert.ok(sbGrpSync.config.groups.some((g) => g.type === "custom" && g.name === "wg-ep"));
+  const sbGrpRecomp = compile(sbGrpSync.config, "singbox", { mode: "template" });
+  assert.deepEqual(sbGrpRecomp.errors, []);
+  assert.deepEqual(sbGrpRecomp.config.endpoints.map((ep) => ep.tag), ["wg-ep"]);
+  assert.equal(sbGrpRecomp.config.outbounds.some((o) => o.tag === "wg-ep"), false);
+
+  // 4. activeClientConfig retains rule_set referenced by custom/logical route rules
+  const sbRetain = createPreset("singbox", "simple");
+  const cnRule = sbRetain.rules.find((r) => r.type === "ruleset" && r.sources.some((s) => s.tag === "GeoSite-CN"));
+  cnRule.enabled = false;
+  sbRetain.rules.push({
+    ...newRule(),
+    type: "custom",
+    values: JSON.stringify({ type: "logical", mode: "and", rules: [{ rule_set: "GeoSite-CN" }, { network: "tcp" }], outbound: "🟢 DIRECT" }),
+  });
+  const activeSb = activeClientConfig(sbRetain);
+  assert.ok(activeSb.nativeBase.route.rule_set.some((rs) => rs.tag === "GeoSite-CN"));
+
+  // 5. Xray routing.rules full reverse-sync (structured, custom, final, template-mode PROXY preservation)
+  const xr = createPreset("xray", "routing");
+  const xrRulesObj = extractConfigSection(compile(xr, "xray", { mode: "template" }), "xray", "rules").config;
+  xrRulesObj.routing.rules.unshift(
+    { domain: ["geosite:openai"], outboundTag: "DIRECT" },
+    { inboundTag: ["tun-in"], port: 53, outboundTag: "dns-out" },
+  );
+  xrRulesObj.routing.rules.push({ network: "tcp,udp", outboundTag: "REJECT" });
+  const xrSync = syncSectionToConfig("xray", "rules", JSON.stringify(xrRulesObj), xr, [], { mode: "template" });
+  assert.deepEqual(xrSync.errors, []);
+  assert.equal(xrSync.exactMatch, true);
+  assert.equal(xrSync.config.rules.length, xr.rules.length + 2);
+  assert.equal(xrSync.config.rules[0].type, "geosite");
+  assert.equal(xrSync.config.rules[0].values, "openai");
+  assert.equal(xrSync.config.rules[1].type, "custom");
+  assert.equal(xrSync.config.rules.at(-1).policy, "PROXY");
+  assert.equal(xrSync.config.final, "REJECT");
+
+  // 6. Clash spaced RULE-SET, custom-referenced rule-provider retention, and unmanaged listener fields
+  const cl = createPreset("clash", "simple");
+  const clRulesText = extractConfigSection(compile(cl, "clash", { mode: "template" }), "clash", "rules").text;
+  const clRulesEdited = clRulesText.replace(
+    "  - RULE-SET,GeoSite-CN,🟢 DIRECT",
+    "  - AND,((RULE-SET,GeoSite-CN),(NETWORK,tcp)),🟢 DIRECT\n  - RULE-SET, GeoIP-CN, 🟢 DIRECT, no-resolve",
+  );
+  const clRulesSync = syncSectionToConfig("clash", "rules", clRulesEdited, cl, [], { mode: "template" });
+  assert.deepEqual(clRulesSync.errors, []);
+  assert.equal(clRulesSync.exactMatch, true);
+  assert.ok(clRulesSync.config.nativeBase.ruleProviders.some((p) => p.tag === "GeoSite-CN"));
+  assert.ok(clRulesSync.config.rules.some((r) => r.type === "ruleset" && r.noResolve === true && r.sources[0].tag === "GeoIP-CN"));
+
+  const clInbSync = syncSectionToConfig(
+    "clash",
+    "inbounds",
+    YAML.stringify({
+      "allow-lan": false,
+      "bind-address": "127.0.0.1",
+      listeners: [{ name: "m1", type: "mixed", port: 7891, tfo: true }],
+    }),
+    cl,
+  );
+  assert.deepEqual(clInbSync.errors, []);
+  assert.equal(clInbSync.exactMatch, true);
+  assert.equal(clInbSync.config.listeners[0].type, "custom");
+  assert.match(clInbSync.config.listeners[0].values, /tfo: true/);
+
+  // 7. Quantumult X spaced filter_local rules preserve exactMatch & existing IDs
+  const qx = createPreset("quantumultx", "routing");
+  const prevGeoId = qx.rules.find((r) => r.type === "geoip").id;
+  const qxRulesText = extractConfigSection(compile(qx, "quantumultx", { mode: "template" }), "quantumultx", "rules").text;
+  const qxEdited = qxRulesText.replace(/^final,/m, "host-suffix, example.com, direct\nfinal,");
+  const qxSync = syncSectionToConfig("quantumultx", "rules", qxEdited, qx, [], { mode: "template" });
+  assert.deepEqual(qxSync.errors, []);
+  assert.equal(qxSync.exactMatch, true);
+  assert.equal(qxSync.config.rules.find((r) => r.type === "geoip").id, prevGeoId);
+  assert.ok(qxSync.config.rules.some((r) => r.type === "domain_suffix" && r.values === "example.com" && r.policy === "DIRECT"));
+});
+
+test("B1 regressions: domain_regex commas, Clash DNS compound keys & custom RULE-SET providers, QX tag first, iOS remote URL commas", () => {
+  // #4: domain_regex with comma quantifiers {1,3} in Clash (regular + logical) and sing-box (route + DNS)
+  const regexPattern = "^[a-z0-9]{1,3}\\.example\\.com$";
+  const clash = createPreset("clash", "simple");
+  clash.rules.unshift(
+    { id: "r-re", enabled: true, name: "regex", type: "domain_regex", values: regexPattern + "\n^foo{2,4}\\.bar$", policy: "DIRECT" },
+    {
+      id: "r-logic-re",
+      enabled: true,
+      name: "logic-regex",
+      type: "native",
+      policy: "DIRECT",
+      nativeRule: {
+        type: "logical",
+        mode: "and",
+        rules: [{ domain_regex: [regexPattern] }, { network: "tcp" }],
+      },
+    },
+  );
+  const clashRes = compile(clash, "clash", { mode: "template" });
+  assert.deepEqual(clashRes.errors, []);
+  assert.ok(clashRes.config.rules.includes("DOMAIN-REGEX," + regexPattern + ",DIRECT"));
+  assert.ok(clashRes.config.rules.includes("DOMAIN-REGEX,^foo{2,4}\\.bar$,DIRECT"));
+  assert.ok(clashRes.config.rules.includes("AND,((DOMAIN-REGEX," + regexPattern + "),(NETWORK,tcp)),DIRECT"));
+
+  const sb = createPreset("singbox", "simple");
+  sb.rules.unshift({ id: "sb-re", enabled: true, name: "regex", type: "domain_regex", values: regexPattern, policy: "DIRECT" });
+  sb.dns.rules.unshift({ id: "sb-dns-re", enabled: true, type: "domain_regex", values: regexPattern + "\n^baz{1,2}$", action: "route", server: sb.dns.final });
+  const sbRes = compile(sb, "singbox", { mode: "template" });
+  assert.deepEqual(sbRes.errors, []);
+  assert.deepEqual(sbRes.config.route.rules[0].domain_regex, [regexPattern]);
+  assert.deepEqual(sbRes.config.dns.rules[0].domain_regex, [regexPattern, "^baz{1,2}$"]);
+
+  // #5: Clash fake-ip-filter & nameserver-policy preserve comma-joined rule-set: / geosite: keys and retain all rule-providers
+  const clashDns = createPreset("clash", "simple");
+  clashDns.nativeBase = {
+    ...(clashDns.nativeBase || {}),
+    ruleProviders: [
+      { tag: "cn", path: "cn.mrs", ext: "mrs", behavior: "domain", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs" },
+      { tag: "private", path: "private.mrs", ext: "mrs", behavior: "domain", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/private.mrs" },
+      { tag: "custom-and", path: "custom-and.mrs", ext: "mrs", behavior: "domain", url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google.mrs" },
+    ],
+  };
+  clashDns.dns.fakeFilter = "rule-set:cn,private\n+.lan";
+  const disabledPol = { id: "dp-off", domains: "rule-set:cn,private", servers: "223.5.5.5" };
+  clashDns.dns.policies = [
+    { id: "dp-1", domains: "rule-set:cn,private\ngeosite:cn,private", servers: "223.5.5.5" },
+    disabledPol,
+  ];
+  clashDns.entryEnabled[entryStateKey("dns.policies", disabledPol)] = false;
+  // #6: Custom Clash rule referencing RULE-SET retains provider from nativeBase.ruleProviders
+  clashDns.rules.unshift({
+    id: "r-custom-rs",
+    enabled: true,
+    name: "custom-and",
+    type: "custom",
+    values: "AND,((RULE-SET,custom-and),(DOMAIN,example.com)),DIRECT",
+    policy: "DIRECT",
+  });
+  const clashDnsRes = compile(clashDns, "clash", { mode: "template" });
+  assert.deepEqual(clashDnsRes.errors, []);
+  assert.deepEqual(clashDnsRes.config.dns["fake-ip-filter"], ["rule-set:cn,private", "+.lan"]);
+  assert.deepEqual(clashDnsRes.config.dns["nameserver-policy"]["rule-set:cn,private"], ["223.5.5.5"]);
+  assert.deepEqual(clashDnsRes.config.dns["nameserver-policy"]["geosite:cn,private"], ["223.5.5.5"]);
+  assert.ok(clashDnsRes.config["rule-providers"].cn);
+  assert.ok(clashDnsRes.config["rule-providers"].private);
+  assert.ok(clashDnsRes.config["rule-providers"]["custom-and"]);
+  assert.match(clashDnsRes.text, /#\s*rule-set:cn,private:/);
+
+  // #7: Quantumult X parseNodes accepts tag= immediately after host:port as well as later positions
+  const qxNodes = parseNodes(
+    [
+      "shadowsocks=1.2.3.4:443, tag=HK-First, method=aes-256-gcm, password=pwd",
+      "shadowsocks=1.2.3.5:443, method=aes-256-gcm, password=pwd, tag=HK-Last",
+      "trojan=1.2.3.6:443, tag=HK-OnlyTag",
+    ].join("\n"),
+    "quantumultx",
+  );
+  assert.deepEqual(qxNodes.map((n) => n.name), ["HK-First", "HK-Last", "HK-OnlyTag"]);
+  assert.throws(() => parseNodes("shadowsocks=1.2.3.4:443, method=aes-256-gcm", "quantumultx"), /无法识别节点名称/);
+  assert.throws(() => parseNodes("shadowsocks=1.2.3.4:443, nottag=HK01", "quantumultx"), /无法识别节点名称/);
+  assert.throws(() => parseNodes("shadowsocks=1.2.3.4:443, tag= , method=aes-256-gcm", "quantumultx"), /无法识别节点名称/);
+  assert.throws(() => parseNodes("shadowsocks=, tag=HK01", "quantumultx"), /无法识别节点名称/);
+
+  // #8: Loon & Quantumult X encode commas in remote subscription URLs without double-encoding %2C
+  const rawCommaUrl = "https://sub.example/feed?flags=a,b&kept=c%2Cd";
+  const qxLine = formatIniRemoteProxyLine({ tag: "Sub1", url: rawCommaUrl, options: {} }, "quantumultx");
+  assert.ok(qxLine.startsWith("https://sub.example/feed?flags=a%2Cb&kept=c%2Cd, tag=Sub1,"));
+  const loonLine = formatIniRemoteProxyLine({ tag: "Sub1", url: rawCommaUrl, options: {} }, "loon");
+  assert.ok(loonLine.startsWith("Sub1 = https://sub.example/feed?flags=a%2Cb&kept=c%2Cd,"));
+});
+
+test("B1 regressions: secrets URL fields, validatePublishedArtifact publicMode coverage, validation & migration fixes", () => {
+  // #10: stripSecrets & publicTemplate redact credentials in 5 URL fields while keeping safe URLs/paths
+  const proj = newProject();
+  proj.clients.clash.panel.dohServer = "https://user:pass@dns.example/dns-query";
+  proj.clients.quantumultx.general.serverCheckUrl = "https://check.example/204?token=secret123";
+  proj.clients.quantumultx.general.geoLocationChecker = "https://user:pw@geo.example/api, https://example.com/geo.js";
+  proj.clients.xray.general.observatoryProbeUrl = "https://probe.example/204?api_key=abc";
+  proj.clients.xray.general.burstConnectivity = "https://user:pw@burst.example/204";
+  const cleaned = stripSecrets(proj);
+  assert.equal(cleaned.clients.clash.panel.dohServer, "");
+  assert.equal(cleaned.clients.quantumultx.general.serverCheckUrl, "");
+  assert.equal(cleaned.clients.quantumultx.general.geoLocationChecker, "");
+  assert.equal(cleaned.clients.xray.general.observatoryProbeUrl, "");
+  assert.equal(cleaned.clients.xray.general.burstConnectivity, "");
+
+  // Non-sensitive values remain intact
+  const safeProj = newProject();
+  safeProj.clients.clash.panel.dohServer = "/dns-query";
+  safeProj.clients.quantumultx.general.serverCheckUrl = "https://www.gstatic.com/generate_204";
+  safeProj.clients.quantumultx.general.geoLocationChecker = "http://ip-api.com/json/?lang=zh-CN, https://example.com/geo.js";
+  safeProj.clients.xray.general.observatoryProbeUrl = "https://www.gstatic.com/generate_204";
+  safeProj.clients.xray.general.burstConnectivity = "https://connectivitycheck.gstatic.com/generate_204";
+  const safeCleaned = stripSecrets(safeProj);
+  assert.equal(safeCleaned.clients.clash.panel.dohServer, "/dns-query");
+  assert.equal(safeCleaned.clients.quantumultx.general.serverCheckUrl, "https://www.gstatic.com/generate_204");
+  assert.equal(safeCleaned.clients.quantumultx.general.geoLocationChecker, "http://ip-api.com/json/?lang=zh-CN, https://example.com/geo.js");
+  assert.equal(safeCleaned.clients.xray.general.observatoryProbeUrl, "https://www.gstatic.com/generate_204");
+  assert.equal(safeCleaned.clients.xray.general.burstConnectivity, "https://connectivitycheck.gstatic.com/generate_204");
+
+  // #21: validatePublishedArtifact publicMode URL policy across Loon, Shadowrocket, Quantumult X, Clash
+  assert.throws(
+    () => validatePublishedArtifact("loon", "[Remote Rewrite]\nhttp://127.0.0.1/rw.conf, tag=RW\n", { publicMode: true }),
+    /HTTPS|受限/,
+  );
+  assert.throws(
+    () => validatePublishedArtifact("loon", "[Remote Script]\nhttp://127.0.0.1/sc.conf, tag=SC\n", { publicMode: true }),
+    /HTTPS|受限/,
+  );
+  assert.throws(
+    () => validatePublishedArtifact("shadowrocket", "[Script]\nhttp-request ^https://a.com/ script-path=http://127.0.0.1/s.js\n", { publicMode: true }),
+    /HTTPS|受限/,
+  );
+  assert.throws(
+    () => validatePublishedArtifact("shadowrocket", "[Plugin]\nhttps://127.0.0.1/p.plugin\n", { publicMode: true }),
+    /受限/,
+  );
+  assert.throws(
+    () => validatePublishedArtifact("shadowrocket", "[General]\nupdate-url = http://evil.example/conf\n", { publicMode: true }),
+    /HTTPS/,
+  );
+  assert.throws(
+    () => validatePublishedArtifact("quantumultx", "[http_backend]\nhttp://127.0.0.1/b.js, tag=B, path=^/b/\n", { publicMode: true }),
+    /HTTPS|受限/,
+  );
+  assert.throws(
+    () => validatePublishedArtifact("clash", "mode: rule\nexternal-doh-server: http://127.0.0.1/dns-query\n", { publicMode: true }),
+    /HTTPS|受限/,
+  );
+  // Legitimate local paths / safe HTTPS URLs pass
+  assert.ok(validatePublishedArtifact("clash", "mode: rule\nexternal-doh-server: /dns-query\n", { publicMode: true }).text);
+  assert.ok(validatePublishedArtifact("shadowrocket", "[Script]\nhttp-request ^https://a.com/ script-path=local.js\n", { publicMode: true }).text);
+  assert.ok(validatePublishedArtifact("quantumultx", "[http_backend]\nlocal.js, tag=Local, path=^/ok/\n", { publicMode: true }).text);
+  assert.ok(validatePublishedArtifact("loon", "[Remote Rewrite]\nhttps://example.com/rw.conf, tag=RW\n", { publicMode: true }).text);
+
+  // #22: sing-box defaultMember validated even without filter/excludeFilter
+  const sbDef = defaultClient("singbox");
+  sbDef.templateId = "custom";
+  sbDef.groups = [
+    { id: "g-proxy", name: "PROXY", type: "select", includeSubscriptions: [], members: ["DIRECT"], defaultMember: "MISSING" },
+  ];
+  const sbDefTplErr = compile(sbDef, "singbox", { mode: "template" });
+  assert.ok(sbDefTplErr.errors.some((e) => /默认成员不在可用成员中/.test(e)));
+  assert.equal(sbDefTplErr.errorDetails[0].section, "groups");
+
+  const sbDefFull = defaultClient("singbox");
+  sbDefFull.templateId = "custom";
+  sbDefFull.nodes = [{ type: "socks", tag: "Node-A", server: "1.1.1.1", server_port: 1080 }];
+  sbDefFull.groups = [
+    { id: "g-proxy", name: "PROXY", type: "select", includeSubscriptions: [SUBSCRIPTION_ALL_ID], members: ["DIRECT"], defaultMember: "Node-Missing" },
+  ];
+  // In template mode with includeSubscriptions, defaultMember may be a node -> allowed
+  assert.deepEqual(compile(sbDefFull, "singbox", { mode: "template" }).errors, []);
+  // In full mode, Node-Missing is absent from available members -> error
+  const sbDefFullErr = compile(sbDefFull, "singbox", { mode: "full" });
+  assert.ok(sbDefFullErr.errors.some((e) => /默认成员不在可用成员中/.test(e)));
+  // With omitWhenEmpty removing child group that was defaultMember -> cleanly cleared without error
+  const sbOmitDef = defaultClient("singbox");
+  sbOmitDef.templateId = "custom";
+  sbOmitDef.nodes = [{ type: "socks", tag: "US-1", server: "1.1.1.1", server_port: 1080 }];
+  sbOmitDef.groups = [
+    { id: "g-main", name: "PROXY", type: "select", includeSubscriptions: [], members: ["HK", "DIRECT"], defaultMember: "HK" },
+    { id: "g-hk", name: "HK", type: "select", includeSubscriptions: [SUBSCRIPTION_ALL_ID], filter: "HK", omitWhenEmpty: true, members: [] },
+  ];
+  const sbOmitDefRes = compile(sbOmitDef, "singbox", { mode: "full" });
+  assert.deepEqual(sbOmitDefRes.errors, []);
+  assert.equal(sbOmitDefRes.config.outbounds.find((o) => o.tag === "PROXY").default, undefined);
+
+  // #23: cascading omitWhenEmpty fixed-point pruning
+  const clashCascade = defaultClient("clash");
+  clashCascade.templateId = "custom";
+  clashCascade.nodes = [{ name: "US-1", type: "ss", server: "1.1.1.1", port: 443, cipher: "aes-128-gcm", password: "p" }];
+  clashCascade.groups = [
+    { id: "g-main", name: "PROXY", type: "select", includeSubscriptions: [SUBSCRIPTION_ALL_ID], members: ["Asia", "DIRECT"] },
+    { id: "g-asia", name: "Asia", type: "select", includeSubscriptions: [], members: ["HK"], omitWhenEmpty: true },
+    { id: "g-hk", name: "HK", type: "select", includeSubscriptions: [SUBSCRIPTION_ALL_ID], filter: "HK", members: [], omitWhenEmpty: true },
+  ];
+  const cascadeRes = compile(clashCascade, "clash", { mode: "full" });
+  assert.deepEqual(cascadeRes.errors, []);
+  assert.deepEqual(cascadeRes.config["proxy-groups"].map((g) => g.name), ["PROXY"]);
+  assert.deepEqual(cascadeRes.config["proxy-groups"][0].proxies, ["US-1", "DIRECT"]);
+
+  // #24: disabled INI native extension with invalid section header does not crash compile()
+  const loonBadExt = createPreset("loon", "simple");
+  const badExtEntry = { id: "bad-ext", name: "Broken", values: "[__proto__]\nfoo = bar" };
+  loonBadExt.nativeExtensionEntries.general = [badExtEntry];
+  loonBadExt.entryEnabled[entryStateKey("extensions:general", badExtEntry)] = false;
+  const loonBadRes = compile(loonBadExt, "loon", { mode: "template" });
+  assert.deepEqual(loonBadRes.errors, []);
+  assert.ok(loonBadRes.text.includes("# [__proto__]"));
+  assert.match(loonBadRes.text, /# foo = bar/);
+
+  // #25: validateRules ignores stale r.sources on non-ruleset rules
+  const clashStale = createPreset("clash", "simple");
+  clashStale.rules.unshift({
+    id: "r-stale",
+    enabled: true,
+    name: "switched",
+    type: "domain_suffix",
+    values: "example.com",
+    sources: [{ path: "bad.srs", ext: "srs", url: "http://evil.example/bad.srs" }],
+    policy: "DIRECT",
+  });
+  assert.deepEqual(compile(clashStale, "clash", { mode: "template" }).errors, []);
+
+  // #26: singboxAnchorToRule preserves outbound on action: "bypass"
+  const legacyProj = newProject();
+  legacyProj.clients.singbox.nativeRouteAnchors = [
+    { after: 0, rule: { domain_suffix: ["bypass.example"], action: "bypass", outbound: "DIRECT" } },
+  ];
+  const migrated = validateProject(legacyProj);
+  const bypassRule = migrated.clients.singbox.rules.find((r) => r.action === "bypass");
+  assert.ok(bypassRule);
+  assert.equal(bypassRule.policy, "DIRECT");
+  const bypassOut = compile(migrated.clients.singbox, "singbox", { mode: "template" });
+  assert.deepEqual(bypassOut.errors, []);
+  assert.equal(bypassOut.config.route.rules.find((r) => r.action === "bypass")?.outbound, "DIRECT");
+
+  // #27: formatDuration lowercases Go duration units & normalizeSingboxInboundNetwork lowercases/deduplicates
+  assert.equal(formatDuration("10M"), "10m");
+  assert.equal(formatDuration("1H30M5S"), "1h30m5s");
+  assert.equal(formatDuration("500MS"), "500ms");
+  assert.equal(normalizeSingboxInboundNetwork("TCP, tcp"), "tcp");
+  assert.equal(normalizeSingboxInboundNetwork("UDP"), "udp");
+  assert.equal(normalizeSingboxInboundNetwork("TCP, UDP"), "");
+  assert.equal(normalizeSingboxInboundNetwork(["TCP", "tcp"]), "tcp");
+
+  // #29: Loon & Quantumult X disabled remoteProviders are omitted from policy groups & interact with omitWhenEmpty
+  const subs = [
+    { id: "sub-a", name: "Alpha", url: "https://nodes.example/alpha" },
+    { id: "sub-b", name: "Beta", url: "https://nodes.example/beta" },
+  ];
+  const loonRem = createPreset("loon", "simple");
+  loonRem.remoteProviders = { "sub-b": { enabled: false } };
+  loonRem.groups.push({
+    id: "g-only-b",
+    name: "OnlyBeta",
+    type: "select",
+    includeSubscriptions: ["sub-b"],
+    members: [],
+    omitWhenEmpty: true,
+  });
+  const loonRemRes = compile(loonRem, "loon", { mode: "full", remoteSubscriptions: subs });
+  assert.deepEqual(loonRemRes.errors, []);
+  const loonRemIni = parseIni(loonRemRes.text);
+  assert.ok(loonRemIni["Remote Proxy"].some((l) => l.startsWith("Beta =") && l.includes("enabled=false")));
+  assert.ok(!loonRemIni["Proxy Group"].some((l) => l.includes("Beta")));
+  assert.ok(!loonRemIni["Proxy Group"].some((l) => l.startsWith("OnlyBeta =")));
+
+  const qxRem = createPreset("quantumultx", "simple");
+  qxRem.remoteProviders = { "sub-b": { enabled: false } };
+  qxRem.groups.push({
+    id: "g-only-b",
+    name: "OnlyBeta",
+    type: "select",
+    includeSubscriptions: ["sub-b"],
+    members: [],
+    omitWhenEmpty: true,
+  });
+  const qxRemRes = compile(qxRem, "quantumultx", { mode: "full", remoteSubscriptions: subs });
+  assert.deepEqual(qxRemRes.errors, []);
+  const qxRemIni = parseIni(qxRemRes.text);
+  assert.ok(qxRemIni.server_remote.some((l) => l.includes("tag=Beta") && l.includes("enabled=false")));
+  assert.ok(!qxRemIni.policy.some((l) => l.includes("Beta")));
+  assert.ok(!qxRemIni.policy.some((l) => l.includes("OnlyBeta")));
+
+  // #53 (shared): errorDetails / warningDetails emit section: "subscriptions"
+  const dupNodeCfg = createPreset("clash", "simple");
+  dupNodeCfg.nodes = [
+    { name: "N1", type: "ss", server: "1.1.1.1", port: 443, cipher: "aes-128-gcm", password: "p" },
+    { name: "N1", type: "ss", server: "1.1.1.2", port: 443, cipher: "aes-128-gcm", password: "p" },
+  ];
+  dupNodeCfg.nodeWarnings = ["sample warning"];
+  const dupRes = compile(dupNodeCfg, "clash", { mode: "full" });
+  assert.equal(dupRes.errorDetails[0].section, "subscriptions");
+  assert.equal(dupRes.warningDetails.find((w) => w.message === "sample warning")?.section, "subscriptions");
+  const badLoonNode = createPreset("loon", "simple");
+  badLoonNode.nodes = [{ name: "MissingNative" }];
+  const badLoonNodeRes = compile(badLoonNode, "loon", { mode: "full" });
+  assert.equal(badLoonNodeRes.errorDetails[0].section, "subscriptions");
+});
+
+test("B1 regressions (#56 & optimization): disabled sing-box endpoints comment, hosts trailing comma, jsonc undefined array, nativeObject with empty values, non-mutating nodes", () => {
+  // #56.1: All sing-box endpoints disabled -> disabled comments appear in full & groups preview while config.endpoints is omitted
+  const sbEp = createPreset("singbox", "simple");
+  const epEntry = {
+    id: "ep-off",
+    name: "wg-off",
+    type: "custom",
+    values: JSON.stringify({ type: "wireguard", tag: "wg-off", address: ["10.0.0.2/32"] }),
+  };
+  sbEp.groups.push(epEntry);
+  sbEp.entryEnabled[entryStateKey("groups", epEntry)] = false;
+  const sbEpRes = compile(sbEp, "singbox", { mode: "template" });
+  assert.deepEqual(sbEpRes.errors, []);
+  assert.equal(sbEpRes.config.endpoints, undefined);
+  assert.match(sbEpRes.text, /\/\/\s*"endpoints": \[/);
+  assert.match(sbEpRes.text, /\/\/\s*"tag": "wg-off"/);
+  const sbEpSec = compileSection(sbEp, "singbox", "groups");
+  assert.match(sbEpSec.text, /\/\/\s*"endpoints": \[/);
+  assert.match(sbEpSec.text, /\/\/\s*"tag": "wg-off"/);
+
+  // #56.2: sing-box hosts DNS server strips trailing comma when single path
+  const sbHosts = createPreset("singbox", "simple");
+  sbHosts.dns.servers.push({ id: "h-1", tag: "dns-hosts", type: "hosts", hostsPath: "/etc/hosts," });
+  const sbHostsRes = compile(sbHosts, "singbox", { mode: "template" });
+  assert.deepEqual(sbHostsRes.errors, []);
+  assert.equal(sbHostsRes.config.dns.servers.find((s) => s.tag === "dns-hosts").path, "/etc/hosts");
+
+  // #56.3: stringifyJsonWithComments converts undefined array elements to null
+  const comments = createDisabledComments();
+  addArrayComment(comments, "items", 1, "{\"disabled\": true}");
+  const jsoncText = stringifyJsonWithComments({ items: [1, undefined, 3], plain: [undefined, "ok"] }, comments);
+  assert.doesNotMatch(jsoncText, /\bundefined\b/);
+  assert.deepEqual(parseJsonc(jsoncText), { items: [1, null, 3], plain: [null, "ok"] });
+
+  // #56.4: buildSingboxOutbound retains nativeObject extras when values === "" while not resurrecting stale nativeBase when nativeObject is absent
+  const sbObj = createPreset("singbox", "simple");
+  sbObj.nativeBase = {
+    ...(sbObj.nativeBase || {}),
+    outbounds: [
+      ...(sbObj.nativeBase?.outbounds || []),
+      { type: "socks", tag: "socks-base", server: "1.1.1.1", server_port: 1080, version: "5" },
+    ],
+  };
+  sbObj.groups.push(
+    {
+      id: "g-native-obj",
+      name: "socks-keep",
+      type: "socks",
+      server: "1.2.3.4",
+      serverPort: 1080,
+      values: "",
+      nativeObject: { type: "socks", version: "5" },
+    },
+    {
+      id: "g-cleared-base",
+      name: "socks-base",
+      nativeTag: "socks-base",
+      type: "socks",
+      server: "1.1.1.1",
+      serverPort: 1080,
+      values: "",
+    },
+  );
+  const sbObjRes = compile(sbObj, "singbox", { mode: "template" });
+  assert.deepEqual(sbObjRes.errors, []);
+  assert.equal(sbObjRes.config.outbounds.find((o) => o.tag === "socks-keep").version, "5");
+  assert.equal(sbObjRes.config.outbounds.find((o) => o.tag === "socks-base").version, undefined);
+
+  // Optimization: compiling sing-box & Xray nodes without structuredClone does not mutate input nodes
+  const sbNode = { type: "socks", name: "N-SB", server: "1.1.1.1", server_port: 1080, _subId: "s1" };
+  const sbNoMut = createPreset("singbox", "simple");
+  sbNoMut.nodes = [sbNode];
+  const sbNoMutRes = compile(sbNoMut, "singbox", { mode: "full" });
+  assert.deepEqual(sbNoMutRes.errors, []);
+  assert.equal(sbNode.tag, undefined);
+  assert.equal(sbNode._subId, "s1");
+
+  const xrNode = { protocol: "vless", tag: "N-XR", settings: { vnext: [] }, _subId: "s1" };
+  const xrNoMut = createPreset("xray", "simple");
+  xrNoMut.outbound.muxEnabled = true;
+  xrNoMut.nodes = [xrNode];
+  const xrNoMutRes = compile(xrNoMut, "xray", { mode: "full" });
+  assert.deepEqual(xrNoMutRes.errors, []);
+  assert.equal(xrNode.mux, undefined);
+  assert.equal(xrNode._subId, "s1");
+  assert.equal(xrNoMutRes.config.outbounds.find((o) => o.tag === "N-XR").mux.enabled, true);
 });

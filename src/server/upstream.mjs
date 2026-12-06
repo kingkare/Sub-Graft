@@ -96,17 +96,15 @@ export async function upstreamRequest(value, options = {}) {
   const { policy, method = 'GET', headers = {}, body, redirectLimit = 2, maxBytes = 1024 * 1024 } = options;
   const signal = options.signal || AbortSignal.timeout(15000);
   const { url, hostname, trusted } = upstreamUrl(value, policy);
-  const resolved = await publicAddress(hostname, trusted, signal);
-  const addressList = Array.isArray(resolved.addresses) && resolved.addresses.length
-    ? resolved.addresses
-    : [{ address: resolved.address, family: resolved.family }];
+  const addressList = await publicAddresses(hostname, trusted, signal);
+  const primary = addressList[0];
   const protocolRequest = url.protocol === 'https:' ? https : http;
   const response = await new Promise((resolve, reject) => {
     const req = protocolRequest(url, {
       method, headers, signal, agent: false,
       lookup(_hostname, settings, done) {
-        if (settings.all) done(null, addressList);
-        else done(null, resolved.address, resolved.family);
+        if (settings?.all) done(null, addressList.map((entry) => ({ ...entry })));
+        else done(null, primary.address, primary.family);
       },
     }, resolve);
     req.on('error', reject);

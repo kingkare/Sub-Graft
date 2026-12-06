@@ -35,8 +35,31 @@ const dnsTabs = computed(() => [
 const serverAddPos = computed(() =>
   store.addPosition("dns.servers", (d.value.servers || []).length, 0),
 );
+function serverExpectIPs(server) {
+  return server?.expectedIPs || server?.expectIPs || "";
+}
+
+function setServerExpectIPs(server, value) {
+  server.expectIPs = value;
+  if ("expectedIPs" in server) {
+    delete server.expectedIPs;
+  }
+}
+
 const serverEntries = computed(() =>
-  withAddRow(d.value.servers || [], serverAddPos.value, (s, idx) => s.id ?? idx),
+  withAddRow(d.value.servers || [], serverAddPos.value, (s, idx) => s.id ?? idx).map(
+    (entry) => {
+      if (entry.isAdd) return entry;
+      const s = entry.item;
+      return {
+        ...entry,
+        enabled: isEntryEnabled(c.value, "dns.servers", s, entry.idx),
+        name: String(s.address || "").trim() || t("DNS 服务器", "DNS Server"),
+        preview: `${s.port ? `:${s.port} · ` : ""}${s.domains ? s.domains.replace(/\s+/g, ", ") : s.queryStrategy || t("默认策略", "Default strategy")}`,
+        expectIPs: serverExpectIPs(s),
+      };
+    },
+  ),
 );
 </script>
 
@@ -65,15 +88,15 @@ const serverEntries = computed(() =>
             v-else
             kind="dns.servers"
             :item-id="entry.item.id ?? entry.idx"
-            :name="String(entry.item.address || '').trim() || t('DNS 服务器', 'DNS Server')"
-            :preview="`${entry.item.port ? `:${entry.item.port} · ` : ''}${entry.item.domains ? entry.item.domains.replace(/\s+/g, ', ') : entry.item.queryStrategy || t('默认策略', 'Default strategy')}`"
-            :disabled="!isEntryEnabled(c, 'dns.servers', entry.item, entry.idx)"
+            :name="entry.name"
+            :preview="entry.preview"
+            :disabled="!entry.enabled"
             sort-zone="dns.servers"
             :sort-index="entry.idx"
           >
         <template #controls>
           <UiSwitch
-            :model-value="isEntryEnabled(c, 'dns.servers', entry.item, entry.idx)"
+            :model-value="entry.enabled"
             :label="t('启用条目', 'Enable entry')"
             @update:model-value="store.toggleEntryEnabled('dns.servers', entry.item, entry.idx, $event)"
           />
@@ -103,7 +126,7 @@ const serverEntries = computed(() =>
             @commit="store.save({ markCustom: true })"
           />
           <UiField :label="t('优先匹配域名 · domains（每行一个）', 'Matched Domains (one per line)')" :model-value="entry.item.domains" area :rows="2" placeholder="geosite:cn" @update:model-value="entry.item.domains = $event" @typing="store.saveTyping(`xds-d:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
-          <UiField :label="t('期望 IP · expectedIPs（每行一个）', 'Expected IPs (one per line)')" :model-value="entry.item.expectIPs" area :rows="2" placeholder="geoip:cn" @update:model-value="entry.item.expectIPs = $event" @typing="store.saveTyping(`xds-e:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+          <UiField :label="t('期望 IP · expectedIPs（每行一个）', 'Expected IPs (one per line)')" :model-value="entry.expectIPs" area :rows="2" placeholder="geoip:cn" @update:model-value="setServerExpectIPs(entry.item, $event)" @typing="store.saveTyping(`xds-e:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
           <UiField :label="t('排除返回 IP · unexpectedIPs（每行一个）', 'Unexpected IPs (one per line)')" :model-value="entry.item.unexpectedIPs" area :rows="2" placeholder="geoip:private" @update:model-value="entry.item.unexpectedIPs = $event" @typing="store.saveTyping(`xds-u:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
           <UiField :label="t('查询超时（毫秒）· timeoutMs', 'Query Timeout (ms)')" :model-value="entry.item.timeoutMs" type="number" placeholder="4000" @update:model-value="entry.item.timeoutMs = $event" @typing="store.saveTyping(`xds-t:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
         </div>

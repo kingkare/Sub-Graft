@@ -105,6 +105,7 @@ export function createSubGraftStore() {
     closeModal: navigation.closeModal,
     unhydratedClients,
     replaceBaseline: persistence.replaceBaseline,
+    rememberHydratedPreset: persistence.rememberHydratedPreset,
     scheduleCompile: () => preview.scheduleCompile(),
   });
 
@@ -134,6 +135,7 @@ export function createSubGraftStore() {
     t,
     api: localizedApi,
     save: persistence.save,
+    rememberSubCache: persistence.rememberSubCache,
     toast,
     closeModal: navigation.closeModal,
     backendApi: publication.backendApi,
@@ -176,6 +178,9 @@ export function createSubGraftStore() {
     markAllHydrated: templates.markAllHydrated,
     applyTheme: persistence.applyTheme,
     applyLocale: persistence.applyLocale,
+    resetRepo: () => repository.resetRepo(),
+    clearRulePicker: () => repository.clearRulePicker(),
+    resetCompileTimer: () => preview.resetCompileTimer(),
   });
 
   function dispose() {

@@ -18,6 +18,45 @@ function stripNodeMeta(node) {
   return rest;
 }
 
+function clonePlainValue(value) {
+  const raw = toRaw(value);
+  if (!raw || typeof raw !== "object") return raw;
+  if (typeof raw.toJSON === "function") return clonePlainValue(raw.toJSON());
+  if (Array.isArray(raw)) {
+    const out = new Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const item = raw[i];
+      out[i] =
+        item === undefined || typeof item === "function" || typeof item === "symbol"
+          ? null
+          : clonePlainValue(item);
+    }
+    return out;
+  }
+  const out = {};
+  for (const k in raw) {
+    if (!Object.hasOwn(raw, k)) continue;
+    const val = raw[k];
+    if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+    out[k] = clonePlainValue(val);
+  }
+  return out;
+}
+
+function stripAndCloneNode(raw) {
+  if (!raw || typeof raw !== "object") return raw;
+  if (typeof raw.toJSON === "function") return clonePlainValue(raw.toJSON());
+  if (Array.isArray(raw)) return clonePlainValue(raw);
+  const out = {};
+  for (const k in raw) {
+    if (!Object.hasOwn(raw, k) || k === "_subId" || k === "_subIds") continue;
+    const val = raw[k];
+    if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+    out[k] = clonePlainValue(val);
+  }
+  return out;
+}
+
 export function tagNodesWithSub(nodes, subId) {
   return markRaw(
     (toRaw(nodes) || []).map((n) => {
@@ -83,7 +122,6 @@ function replaceManualNodes(subs, clientKey, currentNodes, nextManualNodes) {
 export function mergeSubscriptionNodes(subs, clientKey, existing = [], { keepUncached = false } = {}) {
   const rawSubs = toRaw(subs) || [];
   const rawExisting = toRaw(existing) || [];
-  const byContent = new Map();
   const validSubIds = new Set(rawSubs.map(({ id }) => id));
   const cachedIds = keepUncached
     ? new Set(
@@ -120,31 +158,87 @@ export function mergeSubscriptionNodes(subs, clientKey, existing = [], { keepUnc
       );
     }
   }
+  const result = [];
+  const buckets = new Map();
+  const mergeSubIds = (target, ids) => {
+    const prevIds = target._subIds;
+    if (!prevIds || !prevIds.length) {
+      target._subIds = [...new Set(ids)];
+      return;
+    }
+    let changed = false;
+    for (const id of ids) {
+      if (!prevIds.includes(id)) {
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      target._subIds = [...new Set([...prevIds, ...ids])];
+    }
+  };
   for (const sub of [{ id: SUBSCRIPTION_MANUAL_ID, nodesByClient: { [clientKey]: retained } }, ...rawSubs]) {
     const list = toRaw(subscriptionNodes(sub, clientKey)) || [];
     for (const rawItem of list) {
       const raw = toRaw(rawItem);
-      const clean = stripNodeMeta(raw);
-      const fp = JSON.stringify(clean);
+      const isObj = Boolean(
+        raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.toJSON !== "function",
+      );
       const membership = sourceIds(raw);
       const ids = sub.id === SUBSCRIPTION_MANUAL_ID
         ? (membership.length ? membership : [SUBSCRIPTION_MANUAL_ID])
         : [sub.id];
-      const prev = byContent.get(fp);
-      if (prev) {
-        prev._subIds = [...new Set([...(prev._subIds || []), ...ids])];
+      const primaryKey = isObj
+        ? (typeof raw._native === "string"
+            ? "N:" + raw._native
+            : typeof raw.name === "string"
+              ? "n:" + raw.name
+              : typeof raw.tag === "string"
+                ? "t:" + raw.tag
+                : "")
+        : "";
+      const bucket = buckets.get(primaryKey);
+      if (!bucket && primaryKey !== "") {
+        const cloned = stripAndCloneNode(raw);
+        cloned._subIds = [...new Set(ids)];
+        const entry = markRaw(cloned);
+        buckets.set(primaryKey, { node: entry, fp: null });
+        result.push(entry);
+        continue;
+      }
+      const clean = stripAndCloneNode(raw);
+      const fp = JSON.stringify(clean);
+      if (!bucket) {
+        const entry = isObj ? markRaw({ ...clean, _subIds: [...new Set(ids)] }) : clean;
+        buckets.set(primaryKey, new Map([[fp, entry]]));
+        result.push(entry);
+      } else if (bucket instanceof Map) {
+        const prev = bucket.get(fp);
+        if (prev) {
+          if (isObj) mergeSubIds(prev, ids);
+        } else {
+          const entry = isObj ? markRaw({ ...clean, _subIds: [...new Set(ids)] }) : clean;
+          bucket.set(fp, entry);
+          result.push(entry);
+        }
       } else {
-        const cloned = JSON.parse(fp);
-        byContent.set(
-          fp,
-          cloned && typeof cloned === "object" && !Array.isArray(cloned)
-            ? markRaw({ ...cloned, _subIds: [...new Set(ids)] })
-            : cloned,
-        );
+        if (bucket.fp === null) {
+          const { _subIds: _ignored, ...rest } = bucket.node;
+          bucket.fp = JSON.stringify(rest);
+        }
+        if (bucket.fp === fp) {
+          mergeSubIds(bucket.node, ids);
+        } else {
+          const map = new Map([[bucket.fp, bucket.node]]);
+          const entry = isObj ? markRaw({ ...clean, _subIds: [...new Set(ids)] }) : clean;
+          map.set(fp, entry);
+          buckets.set(primaryKey, map);
+          result.push(entry);
+        }
       }
     }
   }
-  return [...byContent.values()];
+  return result;
 }
 
 export function hydratePublishedSources(sources, client) {
@@ -165,6 +259,7 @@ export function createSubscriptionController({
   t,
   api,
   save,
+  rememberSubCache,
   toast,
   closeModal,
   backendApi,
@@ -246,6 +341,7 @@ export function createSubscriptionController({
       source.updatedAt = result.updatedAt || new Date().toISOString();
       source.info = result.info;
       source.warnings = warnings;
+      rememberSubCache?.(source);
       updatedAny = true;
       for (const warning of warnings) {
         notices.push(tr(`${source.name}：${warning}`, `${source.name}: ${warning}`));
@@ -301,11 +397,54 @@ export function createSubscriptionController({
             challenge = await getChallenge(base);
           }
           const sources = toFetch.map(({ id, name, url }) => ({ id, name, url }));
-          const response = await requestApi(
-            "/api/source",
-            { client: key, allClients: true, compact: true, sources, force, challenge },
-            base,
-          );
+          let response;
+          try {
+            response = await requestApi(
+              "/api/source",
+              { client: key, allClients: true, compact: true, sources, force, challenge },
+              base,
+            );
+          } catch (error) {
+            const isTransportFailure = error instanceof TypeError && !error.status;
+            if (
+              !isTransportFailure ||
+              challenge ||
+              state.project !== project ||
+              project.backend !== base
+            ) {
+              throw error;
+            }
+            // On cross-origin Cloudflare Workers Free plan, 6-client allClients conversion
+            // for large subscriptions can exceed the 10ms CPU limit (Error 1102), causing
+            // Cloudflare to return 503 without CORS headers (surfaced as a fetch TypeError).
+            // Retry active-client-only per source before surfacing a clear CORS/CPU hint.
+            const entries = [];
+            for (const source of sources) {
+              try {
+                const single = await requestApi(
+                  "/api/source",
+                  { client: key, sources: [source], force: false },
+                  base,
+                );
+                if (state.project !== project || project.backend !== base) {
+                  return { fetched: 0, notices: [], skipped: false };
+                }
+                if (Array.isArray(single?.entries)) entries.push(...single.entries);
+              } catch (fallbackError) {
+                if (fallbackError?.status) throw fallbackError;
+                if (base && fallbackError instanceof TypeError) {
+                  throw Error(
+                    tr(
+                      "自定义后端请求被 CORS 拦截或中断：请检查后端环境变量 SUBGRAFT_ALLOWED_ORIGINS 是否包含当前站点域名（或 *）；若使用 Cloudflare Workers 免费版，大型订阅解析也可能触发 10ms CPU 限制。",
+                      "Custom backend request failed (CORS or aborted): verify SUBGRAFT_ALLOWED_ORIGINS includes this site origin (or *). On Cloudflare Workers Free plan, very large subscriptions can also hit the 10ms CPU limit.",
+                    ),
+                  );
+                }
+                throw fallbackError;
+              }
+            }
+            response = { entries };
+          }
           if (state.project !== project || project.backend !== base) {
             return { fetched: 0, notices: [], skipped: false };
           }
@@ -631,6 +770,7 @@ export function createSubscriptionController({
   function deleteSource(index) {
     state.editedSources.add(state.project.client);
     const [removed] = state.project.subscriptions.splice(index, 1);
+    if (removed?.url) rememberSubCache?.(removed);
     if (removed?.id) {
       for (const config of Object.values(state.project.clients)) {
         if (config?.remoteProviders && Object.hasOwn(config.remoteProviders, removed.id)) {
@@ -816,7 +956,11 @@ export function createSubscriptionController({
       } else {
         const s = state.project.subscriptions.find((sub) => sub.id === sourceId);
         if (!s) return;
-        if (s.liveNodesByClient) delete s.liveNodesByClient[resolvedClient];
+        if (s.url) rememberSubCache?.(s);
+        if (s.liveNodesByClient) {
+          delete s.liveNodesByClient[resolvedClient];
+          if (!Object.keys(s.liveNodesByClient).length) delete s.liveNodesByClient;
+        }
         (s.nodesByClient ??= {})[resolvedClient] = markRaw([]);
         (s.nodeCounts ??= {})[resolvedClient] = 0;
         s.warnings = [];
@@ -872,7 +1016,11 @@ export function createSubscriptionController({
     } else {
       const s = state.project.subscriptions.find((sub) => sub.id === sourceId);
       if (!s) return;
-      if (s.liveNodesByClient) delete s.liveNodesByClient[resolvedClient];
+      if (s.url) rememberSubCache?.(s);
+      if (s.liveNodesByClient) {
+        delete s.liveNodesByClient[resolvedClient];
+        if (!Object.keys(s.liveNodesByClient).length) delete s.liveNodesByClient;
+      }
       (s.nodesByClient ??= {})[resolvedClient] = tagNodesWithSub(
         d.nodes,
         s.id,

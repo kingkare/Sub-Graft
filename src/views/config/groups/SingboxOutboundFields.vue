@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
+import { singboxDomainResolverTag } from "@/shared/compiler/shared.js";
 import { networkStrategyOptions as getNetworkStrategyOptions } from "@/utils/singbox-options.js";
 import UiField from "@/components/ui/UiField.vue";
 import UiToggleRow from "@/components/ui/UiToggleRow.vue";
@@ -24,6 +25,23 @@ const networkOptions = computed(() => [
   ["tcp", t("tcp", "TCP")],
   ["udp", t("udp", "UDP")],
 ]);
+
+const domainResolverTag = computed(() =>
+  singboxDomainResolverTag(props.item.domainResolver),
+);
+
+function setDomainResolver(next) {
+  const tag = String(next ?? "").trim();
+  if (!tag) {
+    props.item.domainResolver = "";
+    return;
+  }
+  const current = props.item.domainResolver;
+  props.item.domainResolver =
+    current && typeof current === "object" && !Array.isArray(current)
+      ? { ...current, server: tag }
+      : tag;
+}
 
 const isCustom = computed(() => props.item.type === "custom");
 const isDirect = computed(() => props.item.type === "direct");
@@ -122,12 +140,12 @@ const detourOptions = computed(() => {
       />
       <UiField
         :label="t('域名解析器 · domain_resolver', 'Domain Resolver')"
-        :model-value="item.domainResolver || ''"
+        :model-value="domainResolverTag"
         :options="dnsServerOptions"
         dropdown
         clearable
         :placeholder="t('跟随路由默认', 'Follow route default')"
-        @update:model-value="item.domainResolver = $event"
+        @update:model-value="setDomainResolver($event)"
         @commit="store.save({ markCustom: true })"
       />
       <UiField
@@ -503,12 +521,12 @@ const detourOptions = computed(() => {
         />
         <UiField
           :label="t('域名解析器 · domain_resolver', 'Domain Resolver')"
-          :model-value="item.domainResolver || ''"
+          :model-value="domainResolverTag"
           :options="dnsServerOptions"
           dropdown
           clearable
           :placeholder="t('跟随路由默认', 'Follow route default')"
-          @update:model-value="item.domainResolver = $event"
+          @update:model-value="setDomainResolver($event)"
           @commit="store.save({ markCustom: true })"
         />
         <UiField

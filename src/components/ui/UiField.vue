@@ -184,20 +184,11 @@ function handleChoice(value) {
       @blur="emit('commit', modelValue)"
     />
 
-    <!-- Password input wrapped in <form> with visibility toggle -->
-    <form
+    <!-- Password input with visibility toggle -->
+    <div
       v-else-if="isPassword"
       :class="['relative flex w-full min-w-0 items-center', inlineControlClass]"
-      @submit.prevent
     >
-      <input
-        type="text"
-        name="username"
-        autocomplete="username"
-        tabindex="-1"
-        aria-hidden="true"
-        class="hidden"
-      />
       <input
         :id="fieldId"
         :name="fieldId"
@@ -220,7 +211,7 @@ function handleChoice(value) {
       >
         <UiIcon :name="showSecret ? 'eyeOff' : 'eye'" :size="15" />
       </button>
-    </form>
+    </div>
 
     <input
       v-else

@@ -9,30 +9,29 @@ import {
 } from "../model.js";
 import {
   SINGBOX_DIALER_JSON_KEYS,
+  SINGBOX_DNS_ACTION_MANAGED_KEYS,
   SINGBOX_DNS_RULE_MATCH_KEYS,
   SINGBOX_HYSTERIA2_OUTBOUND_KEYS,
-  SINGBOX_MANAGED_DNS_RULE_ACTION_KEYS,
-  SINGBOX_MANAGED_DNS_RULE_MATCH_KEYS,
   SINGBOX_MANAGED_DNS_SERVER_KEYS,
   SINGBOX_MANAGED_INBOUND_KEYS,
   SINGBOX_MANAGED_OUTBOUND_KEYS,
   SINGBOX_MANAGED_ROUTE_KEYS,
-  SINGBOX_MANAGED_ROUTE_RULE_ACTION_KEYS,
-  SINGBOX_MANAGED_ROUTE_RULE_MATCH_KEYS,
   SINGBOX_PROTOCOL_OUTBOUND_KEYS,
   SINGBOX_REMOVED_OUTBOUND_TYPES,
-  SINGBOX_ROUTE_RULE_MATCH_KEYS,
+  SINGBOX_ROUTE_ACTION_MANAGED_KEYS,
   SINGBOX_SERVERLESS_OUTBOUND_TYPES,
-  classifySingboxRuleType,
+  SINGBOX_STRUCTURED_ROUTE_MATCH_KEYS,
   extractSingboxDialerFields,
   formatDuration,
   normalizeSingboxInboundNetwork,
   parseDurationSeconds,
+  parseJsonc,
   tagAlias,
 } from "../compiler/shared.js";
 import {
   boolVal,
   canonicalEqual,
+  createEntryMatcher,
   hostsStr,
   intVal,
   listStr,
@@ -43,19 +42,22 @@ import {
 const SINGBOX_INBOUND_TYPE_SET = new Set(SINGBOX_INBOUND_TYPES.map(([t]) => t));
 const SINGBOX_PROTOCOL_KEY_SET = new Set(SINGBOX_PROTOCOL_OUTBOUND_KEYS);
 const SINGBOX_ROUTE_ACTION_SET = new Set(SINGBOX_ROUTE_ACTIONS.map(([a]) => a));
-const SINGBOX_DNS_RULE_MATCH_KEYS_WITH_RANGE = [...SINGBOX_DNS_RULE_MATCH_KEYS, "port_range"];
-const SINGBOX_ROUTE_RULE_MATCH_KEYS_WITH_RANGE = [...SINGBOX_ROUTE_RULE_MATCH_KEYS, "port_range"];
+const SINGBOX_DNS_MATCH_KEY_SET = new Set(SINGBOX_DNS_RULE_MATCH_KEYS);
+const SINGBOX_ROUTE_MATCH_KEY_SET = new Set(SINGBOX_STRUCTURED_ROUTE_MATCH_KEYS);
 
 const MANAGED_DNS_SERVER_KEY_SET = new Set(SINGBOX_MANAGED_DNS_SERVER_KEYS);
-const MANAGED_DNS_RULE_KEY_SET = new Set([
-  ...SINGBOX_MANAGED_DNS_RULE_MATCH_KEYS,
-  ...SINGBOX_MANAGED_DNS_RULE_ACTION_KEYS,
-]);
-const MANAGED_ROUTE_RULE_ACTION_KEY_SET = new Set(SINGBOX_MANAGED_ROUTE_RULE_ACTION_KEYS);
-const MANAGED_ROUTE_RULE_KEY_SET = new Set([
-  ...SINGBOX_MANAGED_ROUTE_RULE_MATCH_KEYS,
-  ...SINGBOX_MANAGED_ROUTE_RULE_ACTION_KEYS,
-]);
+
+function matchesCustomJsonRule(existing, targetObj, serialized) {
+  if (existing?.type !== "custom") return false;
+  const rawText = String(existing.values || "").trim();
+  if (rawText === serialized) return true;
+  if (!rawText) return false;
+  try {
+    return canonicalEqual(parseJsonc(rawText), targetObj);
+  } catch {
+    return false;
+  }
+}
 const MANAGED_INBOUND_KEY_SET = new Set(SINGBOX_MANAGED_INBOUND_KEYS);
 const MANAGED_OUTBOUND_KEY_SET = new Set(SINGBOX_MANAGED_OUTBOUND_KEYS);
 const MANAGED_DIRECT_OUTBOUND_KEY_SET = new Set([
@@ -170,105 +172,168 @@ export function syncSingbox(section, parsed, c, options) {
     d.cacheCapacity = intVal(dns.cache_capacity, "");
     d.clientSubnet = dns.client_subnet ? String(dns.client_subnet) : "";
     if (Array.isArray(dns.servers)) {
-      const prev = d.servers || [];
-      d.servers = dns.servers.map((s) => {
-        const existing = prev.find((x) => x.tag === s.tag);
+      const serverMatcher = createEntryMatcher(c, "dns.servers", d.servers || []);
+      const nextServers = dns.servers.map((s) => {
+        const matched = serverMatcher.take((x) => x.tag === s.tag);
+        const existing = matched?.item;
         const rem = unmanagedRemainder(s, MANAGED_DNS_SERVER_KEY_SET);
-        return {
-          id: existing?.id || uid(),
-          tag: String(s.tag || ""),
-          type: String(s.type || "udp"),
-          server: s.server ? String(s.server) : "",
-          port: s.server_port !== undefined ? intVal(s.server_port, "") : "",
-          path: s.path && s.type !== "hosts" ? String(s.path) : "/dns-query",
-          detour: s.detour ? tagAlias(String(s.detour)) : "",
-          resolver: preserveDomainResolver(s.domain_resolver),
-          inet4: s.inet4_range ? String(s.inet4_range) : "",
-          inet6: s.inet6_range ? String(s.inet6_range) : "",
-          predefined: s.predefined ? hostsStr(s.predefined) : "",
-          hostsPath: s.type === "hosts" && s.path ? listStr(s.path) : "",
-          interfaceName: s.interface ? String(s.interface) : "",
-                    ...(s.tag ? { nativeTag: String(s.tag) } : {}),
-          nativeType: String(s.type || "udp"),
-          ...(rem ? { native: rem } : {}),
-        };
+        return serverMatcher.track(
+          {
+            id: existing?.id || uid(),
+            tag: String(s.tag || ""),
+            type: String(s.type || "udp"),
+            server: s.server ? String(s.server) : "",
+            port: s.server_port !== undefined ? intVal(s.server_port, "") : "",
+            path: s.path && s.type !== "hosts" ? String(s.path) : "/dns-query",
+            detour: s.detour ? tagAlias(String(s.detour)) : "",
+            resolver: preserveDomainResolver(s.domain_resolver),
+            inet4: s.inet4_range ? String(s.inet4_range) : "",
+            inet6: s.inet6_range ? String(s.inet6_range) : "",
+            predefined: s.predefined ? hostsStr(s.predefined) : "",
+            hostsPath: s.type === "hosts" && s.path ? listStr(s.path) : "",
+            interfaceName: s.interface ? String(s.interface) : "",
+            ...(s.tag ? { nativeTag: String(s.tag) } : {}),
+            nativeType: String(s.type || "udp"),
+            ...(rem ? { native: rem } : {}),
+          },
+          matched,
+        );
       });
+      d.servers = serverMatcher.preserveDisabled(nextServers);
     }
     if (Array.isArray(dns.rules)) {
-      const prev = d.rules || [];
-      d.rules = dns.rules.map((r, idx) => {
-        let type;
-        let values;
-        if (r && typeof r === "object" && r.type !== "logical" && r.port_range !== undefined) {
-          const matched = SINGBOX_DNS_RULE_MATCH_KEYS_WITH_RANGE.filter((k) => r[k] !== undefined);
-          if (matched.every((k) => k === "port" || k === "port_range")) {
-            type = "port";
+      const dnsRuleMatcher = createEntryMatcher(c, "dns.rules", d.rules || []);
+      const takePrev = (predicate) => dnsRuleMatcher.take(predicate);
+      const nextDnsRules = [];
+      for (const r of dns.rules) {
+        if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+        const explicitAction = typeof r.action === "string" ? r.action.trim() : "";
+        const effectiveAction = explicitAction || "route";
+        const allowedActionKeys = Object.hasOwn(SINGBOX_DNS_ACTION_MANAGED_KEYS, effectiveAction)
+          ? SINGBOX_DNS_ACTION_MANAGED_KEYS[effectiveAction]
+          : null;
+        const needsServer = effectiveAction === "route" || effectiveAction === "evaluate";
+        const hasServer = typeof r.server === "string" && r.server.trim().length > 0;
+        const nonActionKeys = allowedActionKeys
+          ? Object.keys(r).filter((k) => r[k] !== undefined && !allowedActionKeys.has(k))
+          : [];
+
+        let type = "custom";
+        let values = "";
+        let clashMode = "";
+
+        if (allowedActionKeys && r.type !== "logical" && (!needsServer || hasServer)) {
+          if (nonActionKeys.length > 0 && nonActionKeys.every((k) => k === "port" || k === "port_range")) {
             const singlePorts = r.port !== undefined ? [r.port].flat().map(String) : [];
-            const rangePorts = [r.port_range].flat().map(formatSyncedPortRange);
-            values = [...singlePorts, ...rangePorts].join("\n");
-          } else {
-            type = "custom";
+            const rangePorts = r.port_range !== undefined ? [r.port_range].flat().map(formatSyncedPortRange) : [];
+            values = [...singlePorts, ...rangePorts].filter(Boolean).join("\n");
+            if (values) type = "port";
+          } else if (nonActionKeys.length === 1) {
+            const key = nonActionKeys[0];
+            if (key === "clash_mode") {
+              if (typeof r.clash_mode === "string" && r.clash_mode.trim()) {
+                type = "clash_mode";
+                values = r.clash_mode.trim();
+              }
+            } else if (SINGBOX_DNS_MATCH_KEY_SET.has(key)) {
+              values = listStr(r[key]).trim();
+              if (values) type = key;
+            }
+          } else if (
+            nonActionKeys.length === 2 &&
+            nonActionKeys.includes("rule_set") &&
+            nonActionKeys.includes("clash_mode") &&
+            typeof r.clash_mode === "string" &&
+            r.clash_mode.trim()
+          ) {
+            values = listStr(r.rule_set).trim();
+            if (values) {
+              type = "rule_set";
+              clashMode = r.clash_mode.trim();
+            }
           }
-        } else {
-          type = classifySingboxRuleType(r, SINGBOX_DNS_RULE_MATCH_KEYS, {
-            allowRuleSetClashMode: true,
-            fallback: "custom",
-          });
-          if (type !== "custom") values = listStr(r[type]);
         }
+
         if (type === "custom") {
-          return {
-            id: prev[idx]?.id || uid(),
-            type: "custom",
-            name: prev[idx]?.name || "",
-            values: JSON.stringify(r, null, 2),
-            action: r.action || "",
-            server: r.server || d.final || "",
-          };
+          const serialized = JSON.stringify(r, null, 2);
+          const matchedEntry = takePrev((prevItem) => matchesCustomJsonRule(prevItem, r, serialized));
+          const matched = matchedEntry?.item;
+          nextDnsRules.push(
+            dnsRuleMatcher.track(
+              {
+                id: matched?.id || uid(),
+                type: "custom",
+                name: matched?.name || "",
+                values: serialized,
+                action: explicitAction,
+                server: r.server || d.final || "",
+              },
+              matchedEntry,
+            ),
+          );
+          continue;
         }
-        const extraPreserve = type === "rule_set" ? new Set(["clash_mode"]) : null;
-        const rem = unmanagedRemainder(r, MANAGED_DNS_RULE_KEY_SET, extraPreserve);
-        return {
-          id: prev[idx]?.id || uid(),
-          type,
-          values,
-          server: r.server || d.final || "",
-          action: [
-            "route",
-            "evaluate",
-            "respond",
-            "reject",
-            "route-options",
-            "predefined",
-          ].includes(r.action)
-            ? r.action
-            : "",
-          rejectMethod: r.method ? String(r.method) : "",
-          noDrop: boolVal(r.no_drop, false),
-          rcode: r.rcode ? String(r.rcode) : "",
-          answer: listStr(r.answer),
-          disableCache: boolVal(r.disable_cache, false),
-          disableOptimisticCache: boolVal(r.disable_optimistic_cache, false),
-          rewriteTtl: intVal(r.rewrite_ttl, ""),
-          clientSubnet: r.client_subnet ? String(r.client_subnet) : "",
-          ...(rem ? { nativeRule: rem } : {}),
-        };
-      });
+
+        const matchedEntry = takePrev(
+          (prevItem) =>
+            prevItem.type === type &&
+            prevItem.values === values &&
+            (prevItem.action || "") === explicitAction,
+        );
+        const matched = matchedEntry?.item;
+        nextDnsRules.push(
+          dnsRuleMatcher.track(
+            {
+              id: matched?.id || uid(),
+              type,
+              values,
+              server: r.server || d.final || "",
+              action: explicitAction,
+              rejectMethod: r.method ? String(r.method) : "",
+              noDrop: boolVal(r.no_drop, false),
+              rcode: r.rcode ? String(r.rcode) : "",
+              answer: listStr(r.answer),
+              disableCache: boolVal(r.disable_cache, false),
+              disableOptimisticCache: boolVal(r.disable_optimistic_cache, false),
+              rewriteTtl: intVal(r.rewrite_ttl, ""),
+              clientSubnet: r.client_subnet ? String(r.client_subnet) : "",
+              ...(clashMode ? { nativeRule: { clash_mode: clashMode } } : {}),
+            },
+            matchedEntry,
+          ),
+        );
+      }
+      d.rules = dnsRuleMatcher.preserveDisabled(nextDnsRules);
     }
     return;
   }
 
   if (section === "inbounds" && Array.isArray(parsed.inbounds)) {
-    const prev = c.inbounds || [];
-    c.inbounds = parsed.inbounds.map((inb, idx) => {
-      const existing = prev.find((x) => x.tag && x.tag === inb.tag);
+    const inboundMatcher = createEntryMatcher(c, "inbounds", c.inbounds || []);
+    const nextInbounds = parsed.inbounds.map((inb, idx) => {
+      const serialized = !inb || typeof inb !== "object" || !SINGBOX_INBOUND_TYPE_SET.has(inb.type)
+        ? JSON.stringify(inb, null, 2)
+        : "";
+      const matched = inboundMatcher.take((x) => {
+        if (inb?.tag && x.tag && x.tag === inb.tag) return true;
+        if (x.type === "custom" && inb && typeof inb === "object") {
+          if (inb.tag && x.name === inb.tag) return true;
+          return matchesCustomJsonRule(x, inb, serialized || JSON.stringify(inb, null, 2));
+        }
+        return false;
+      });
+      const existing = matched?.item;
       if (!inb || typeof inb !== "object" || !SINGBOX_INBOUND_TYPE_SET.has(inb.type)) {
-        return {
-          ...newSingboxInbound("custom", idx + 1),
-          id: existing?.id || uid(),
-          name: inb?.tag || inb?.type || tx("自定义入站", "Custom Inbound"),
-          values: JSON.stringify(inb, null, 2),
-        };
+        return inboundMatcher.track(
+          {
+            ...newSingboxInbound("custom", idx + 1),
+            id: existing?.id || uid(),
+            enabled: true,
+            name: inb?.tag || inb?.type || tx("自定义入站", "Custom Inbound"),
+            values: serialized,
+          },
+          matched,
+        );
       }
       const rem = unmanagedRemainder(inb, MANAGED_INBOUND_KEY_SET);
       const item = {
@@ -310,8 +375,9 @@ export function syncSingbox(section, parsed, c, options) {
           udpMapping: boolVal(inb.udp_mapping, false),
         });
       }
-      return item;
+      return inboundMatcher.track(item, matched);
     });
+    c.inbounds = inboundMatcher.preserveDisabled(nextInbounds);
     return;
   }
 
@@ -339,8 +405,9 @@ export function syncSingbox(section, parsed, c, options) {
     return;
   }
 
-  if (section === "groups" && Array.isArray(parsed.outbounds)) {
+  if (section === "groups" && (Array.isArray(parsed.outbounds) || Array.isArray(parsed.endpoints))) {
     const prev = c.groups || [];
+    const groupMatcher = createEntryMatcher(c, "groups", prev);
     const extraNodeNames = opts.extraNodeNames || new Set();
     const nodeTags = new Set([
       ...(opts.mode === "template" ? [] : (c.nodes || []).map((n) => n.tag || n.name)),
@@ -351,7 +418,7 @@ export function syncSingbox(section, parsed, c, options) {
         (t) => !["select", "url-test", "direct", "custom"].includes(t),
       ),
     );
-    const managedOutbounds = parsed.outbounds.filter(
+    const managedOutbounds = (Array.isArray(parsed.outbounds) ? parsed.outbounds : []).filter(
       (o) =>
         o &&
         typeof o === "object" &&
@@ -359,11 +426,12 @@ export function syncSingbox(section, parsed, c, options) {
         !nodeTags.has(o.tag),
     );
     const mapped = managedOutbounds.map((o) => {
-      const existing = prev.find((x) => x.name === o.tag || x.nativeTag === o.tag);
+      const matched = groupMatcher.take((x) => x.name === o.tag || x.nativeTag === o.tag);
+      const existing = matched?.item;
       if (["selector", "urltest"].includes(o.type)) {
         const membersRaw = (o.outbounds || []).map((t) => tagAlias(String(t)));
         const rem = unmanagedRemainder(o, MANAGED_OUTBOUND_KEY_SET);
-        return {
+        return groupMatcher.track({
           id: existing?.id || uid(),
           name: String(o.tag || ""),
           type: o.type === "selector" ? "select" : "url-test",
@@ -380,11 +448,11 @@ export function syncSingbox(section, parsed, c, options) {
           interruptExistConnections: boolVal(o.interrupt_exist_connections, false),
                     ...(rem ? { nativeObject: rem, nativeType: o.type } : {}),
           nativeTag: o.tag,
-        };
+        }, matched);
       }
       if (o.type === "direct") {
         const rem = unmanagedRemainder(o, MANAGED_DIRECT_OUTBOUND_KEY_SET);
-        return {
+        return groupMatcher.track({
           id: existing?.id || uid(),
           name: String(o.tag || "DIRECT"),
           type: "direct",
@@ -395,7 +463,7 @@ export function syncSingbox(section, parsed, c, options) {
           ...extractSingboxDialerFields(o, tagAlias),
                     ...(rem ? { nativeObject: rem, nativeType: "direct" } : {}),
           nativeTag: o.tag,
-        };
+        }, matched);
       }
       if (protocolTypes.has(o.type)) {
         const excludeKeys =
@@ -456,7 +524,7 @@ export function syncSingbox(section, parsed, c, options) {
           };
         }
         const serverless = SINGBOX_SERVERLESS_OUTBOUND_TYPES.has(o.type);
-        return {
+        return groupMatcher.track({
           id: existing?.id || uid(),
           name: String(o.tag || ""),
           type: o.type,
@@ -482,21 +550,50 @@ export function syncSingbox(section, parsed, c, options) {
           ...extractSingboxDialerFields(o, tagAlias, { basicOnly: true }),
           values: Object.keys(rest).length ? JSON.stringify(rest, null, 2) : "",
           nativeTag: o.tag,
-        };
+        }, matched);
       }
-      return {
-        id: existing?.id || uid(),
-        name: String(o.tag || o.type || tx("自定义出站", "Custom Outbound")),
-        type: "custom",
-        includeSubscriptions: [],
-        filter: "",
-        excludeFilter: "",
-        members: [],
-        values: JSON.stringify(o, null, 2),
-        nativeTag: o.tag,
-      };
+      return groupMatcher.track(
+        {
+          id: existing?.id || uid(),
+          name: String(o.tag || o.type || tx("自定义出站", "Custom Outbound")),
+          type: "custom",
+          includeSubscriptions: [],
+          filter: "",
+          excludeFilter: "",
+          members: [],
+          values: JSON.stringify(o, null, 2),
+          nativeTag: o.tag,
+        },
+        matched,
+      );
     });
-    c.groups = preserveOmittedGroups(prev, mapped, opts.baselineGroupNames);
+    const managedEndpoints = (Array.isArray(parsed.endpoints) ? parsed.endpoints : [])
+      .filter((ep) => ep && typeof ep === "object" && !Array.isArray(ep) && !nodeTags.has(ep.tag))
+      .map((ep) => {
+        const matched = groupMatcher.take((x) => x.name === ep.tag || x.nativeTag === ep.tag);
+        const existing = matched?.item;
+        return groupMatcher.track(
+          {
+            id: existing?.id || uid(),
+            name: String(ep.tag || ep.type || tx("自定义端点", "Custom Endpoint")),
+            type: "custom",
+            includeSubscriptions: [],
+            filter: "",
+            excludeFilter: "",
+            members: [],
+            values: JSON.stringify(ep, null, 2),
+            nativeTag: ep.tag,
+          },
+          matched,
+        );
+      });
+    if (c.nativeBase?.endpoints) {
+      delete c.nativeBase.endpoints;
+      if (!Object.keys(c.nativeBase).length) delete c.nativeBase;
+    }
+    c.groups = groupMatcher.preserveDisabled(
+      preserveOmittedGroups(prev, [...mapped, ...managedEndpoints], opts.baselineGroupNames, c),
+    );
     return;
   }
 
@@ -578,93 +675,92 @@ export function syncSingbox(section, parsed, c, options) {
     }
 
     if (Array.isArray(route.rules)) {
-      const unusedExisting = [...(c.rules || [])];
-      const takeExisting = (predicate) => {
-        const idx = unusedExisting.findIndex(predicate);
-        return idx >= 0 ? unusedExisting.splice(idx, 1)[0] : null;
-      };
-      const unusedAnchors = [...(c.nativeRouteAnchors || [])];
-      const takeAnchor = (rule) => {
-        const idx = unusedAnchors.findIndex((a) => canonicalEqual(a?.rule, rule));
-        return idx >= 0 ? unusedAnchors.splice(idx, 1)[0] : null;
-      };
+      const ruleMatcher = createEntryMatcher(c, "rules", c.rules || []);
+      const takeExisting = (predicate) => ruleMatcher.take(predicate);
 
       const nextRules = [];
-      const nextAnchors = [];
       for (const rule of route.rules) {
         if (!rule || typeof rule !== "object" || Array.isArray(rule)) continue;
-        if (takeAnchor(rule) || (!rule.outbound && rule.type === "logical")) {
-          nextAnchors.push({ after: nextRules.length, rule: structuredClone(rule) });
-          continue;
-        }
 
         const explicitAction = typeof rule.action === "string" ? rule.action.trim() : "";
         const validAction = !explicitAction || SINGBOX_ROUTE_ACTION_SET.has(explicitAction);
+        const effectiveAction = explicitAction || "route";
+        const allowedActionKeys = validAction
+          ? SINGBOX_ROUTE_ACTION_MANAGED_KEYS[effectiveAction] || null
+          : null;
+        const hasOutbound = typeof rule.outbound === "string" && rule.outbound.trim().length > 0;
+        const nonActionKeys = allowedActionKeys
+          ? Object.keys(rule).filter((k) => rule[k] !== undefined && !allowedActionKeys.has(k))
+          : [];
 
-        let type;
+        let type = "custom";
         let values = "";
         let ruleSources = [];
+        let clashMode = "";
 
-        if (!validAction) {
-          type = "custom";
-        } else if (rule.type !== "logical" && rule.port_range !== undefined) {
-          const matched = SINGBOX_ROUTE_RULE_MATCH_KEYS_WITH_RANGE.filter(
-            (k) => rule[k] !== undefined,
-          );
-          if (matched.every((k) => k === "port" || k === "port_range")) {
-            type = "port";
+        if (allowedActionKeys && rule.type !== "logical" && (effectiveAction !== "route" || hasOutbound)) {
+          if (nonActionKeys.length === 0) {
+            if (explicitAction) type = "all";
+          } else if (nonActionKeys.every((k) => k === "port" || k === "port_range")) {
             const singlePorts = rule.port !== undefined ? [rule.port].flat().map(String) : [];
-            const rangePorts = [rule.port_range].flat().map(formatSyncedPortRange);
-            values = [...singlePorts, ...rangePorts].join("\n");
-          } else {
-            type = "custom";
-          }
-        } else {
-          const matched = SINGBOX_ROUTE_RULE_MATCH_KEYS.filter((k) => rule[k] !== undefined);
-          if (rule.type !== "logical" && matched.length === 0 && explicitAction) {
-            type = "all";
-          } else {
-            const classified = classifySingboxRuleType(rule, SINGBOX_ROUTE_RULE_MATCH_KEYS, {
-              allowRuleSetClashMode: true,
-              fallback: "custom",
-            });
-            if (classified === "rule_set") {
+            const rangePorts = rule.port_range !== undefined ? [rule.port_range].flat().map(formatSyncedPortRange) : [];
+            values = [...singlePorts, ...rangePorts].filter(Boolean).join("\n");
+            if (values) type = "port";
+          } else if (nonActionKeys.length === 1) {
+            const key = nonActionKeys[0];
+            if (key === "rule_set") {
               const tags = [rule.rule_set].flat().filter(Boolean).map(String);
               if (tags.length && tags.every((tag) => ruleSetSources.has(tag))) {
                 type = "ruleset";
                 ruleSources = tags.map((tag) => ruleSetSources.get(tag));
                 values = tags.join("\n");
-              } else {
-                type = "custom";
               }
-            } else if (classified === "ip_is_private") {
-              type = "native";
-            } else if (classified === "custom") {
-              type = "custom";
-            } else {
-              type = classified;
-              values = listStr(rule[classified]);
+            } else if (key === "clash_mode") {
+              if (typeof rule.clash_mode === "string" && rule.clash_mode.trim()) {
+                type = "clash_mode";
+                values = rule.clash_mode.trim();
+              }
+            } else if (SINGBOX_ROUTE_MATCH_KEY_SET.has(key)) {
+              values = listStr(rule[key]).trim();
+              if (values) type = key;
+            }
+          } else if (
+            nonActionKeys.length === 2 &&
+            nonActionKeys.includes("rule_set") &&
+            nonActionKeys.includes("clash_mode") &&
+            typeof rule.clash_mode === "string" &&
+            rule.clash_mode.trim()
+          ) {
+            const tags = [rule.rule_set].flat().filter(Boolean).map(String);
+            if (tags.length && tags.every((tag) => ruleSetSources.has(tag))) {
+              type = "ruleset";
+              ruleSources = tags.map((tag) => ruleSetSources.get(tag));
+              values = tags.join("\n");
+              clashMode = rule.clash_mode.trim();
             }
           }
         }
 
         if (type === "custom") {
           const serialized = JSON.stringify(rule, null, 2);
-          const matched = takeExisting(
-            (r) => r.type === "custom" && String(r.values || "").trim() === serialized,
+          const matchedEntry = takeExisting((r) => matchesCustomJsonRule(r, rule, serialized));
+          const matched = matchedEntry?.item;
+          nextRules.push(
+            ruleMatcher.track(
+              {
+                ...newRule(),
+                id: matched?.id || uid(),
+                name: matched?.name || "",
+                type: "custom",
+                values: serialized,
+                policy: rule.outbound ? tagAlias(String(rule.outbound)) : matched?.policy || "DIRECT",
+              },
+              matchedEntry,
+            ),
           );
-          nextRules.push({
-            ...newRule(),
-            id: matched?.id || uid(),
-            name: matched?.name || "",
-            type: "custom",
-            values: serialized,
-            policy: rule.outbound ? tagAlias(String(rule.outbound)) : matched?.policy || "DIRECT",
-          });
           continue;
         }
 
-        const effectiveAction = explicitAction || "route";
         const policy =
           effectiveAction === "reject"
             ? "REJECT"
@@ -674,7 +770,7 @@ export function syncSingbox(section, parsed, c, options) {
                 ? c.final || "DIRECT"
                 : "";
 
-        const matched = takeExisting((r) => {
+        const matchedEntry = takeExisting((r) => {
           if (r.type !== type) return false;
           if (type === "ruleset") {
             const prevTags = (r.sources || []).map((s) => s.tag).join(",");
@@ -684,49 +780,48 @@ export function syncSingbox(section, parsed, c, options) {
           if (type === "all") return (r.action || "") === explicitAction;
           return r.values === values;
         });
-
-        const rem =
-          type === "native"
-            ? unmanagedRemainder(rule, MANAGED_ROUTE_RULE_ACTION_KEY_SET)
-            : unmanagedRemainder(
-                rule,
-                MANAGED_ROUTE_RULE_KEY_SET,
-                type === "ruleset" ? new Set(["clash_mode"]) : null,
-              );
+        const matched = matchedEntry?.item;
 
         const defaultName =
           type === "ruleset"
             ? ruleSources.map((s) => s.tag).join(" / ")
-            : values
-              ? values.split("\n").join(" / ")
-              : explicitAction || "";
+            : type === "all"
+              ? ""
+              : values
+                ? values.split("\n").join(" / ")
+                : explicitAction || "";
 
-        nextRules.push({
-          ...newRule(),
-          id: matched?.id || uid(),
-          name: matched?.name || defaultName,
-          type,
-          values: type === "native" || type === "all" ? "" : values,
-          sources: ruleSources,
-          action: explicitAction,
-          policy,
-          ...(rule.method ? { rejectMethod: String(rule.method) } : {}),
-          ...(boolVal(rule.no_drop, false) ? { noDrop: true } : {}),
-          ...(rule.sniffer !== undefined ? { sniffer: listStr(rule.sniffer) } : {}),
-          ...(rule.timeout ? { actionTimeout: String(rule.timeout) } : {}),
-          ...(rule.server ? { resolveServer: String(rule.server) } : {}),
-          ...(rule.strategy ? { resolveStrategy: String(rule.strategy) } : {}),
-          ...(rule.override_address ? { overrideAddress: String(rule.override_address) } : {}),
-          ...(rule.override_port !== undefined ? { overridePort: intVal(rule.override_port, "") } : {}),
-          ...(rule.network_strategy ? { networkStrategy: String(rule.network_strategy) } : {}),
-          ...(rule.fallback_delay ? { fallbackDelay: String(rule.fallback_delay) } : {}),
-          ...(rule.udp_timeout ? { udpTimeout: String(rule.udp_timeout) } : {}),
-          ...(rem ? { nativeRule: rem } : {}),
-        });
+        nextRules.push(
+          ruleMatcher.track(
+            {
+              ...newRule(),
+              id: matched?.id || uid(),
+              name: matched?.name ?? defaultName,
+              type,
+              values: type === "all" ? "" : values,
+              sources: ruleSources,
+              action: explicitAction,
+              policy,
+              ...(rule.method ? { rejectMethod: String(rule.method) } : {}),
+              ...(boolVal(rule.no_drop, false) ? { noDrop: true } : {}),
+              ...(rule.sniffer !== undefined ? { sniffer: listStr(rule.sniffer) } : {}),
+              ...(rule.timeout ? { actionTimeout: String(rule.timeout) } : {}),
+              ...(rule.server ? { resolveServer: String(rule.server) } : {}),
+              ...(rule.strategy ? { resolveStrategy: String(rule.strategy) } : {}),
+              ...(rule.override_address ? { overrideAddress: String(rule.override_address) } : {}),
+              ...(rule.override_port !== undefined ? { overridePort: intVal(rule.override_port, "") } : {}),
+              ...(rule.network_strategy ? { networkStrategy: String(rule.network_strategy) } : {}),
+              ...(rule.fallback_delay ? { fallbackDelay: String(rule.fallback_delay) } : {}),
+              ...(rule.udp_timeout ? { udpTimeout: String(rule.udp_timeout) } : {}),
+              ...(clashMode ? { nativeRule: { clash_mode: clashMode } } : {}),
+            },
+            matchedEntry,
+          ),
+        );
       }
 
-      c.rules = nextRules;
-      c.nativeRouteAnchors = nextAnchors;
+      c.rules = ruleMatcher.preserveDisabled(nextRules);
+      delete c.nativeRouteAnchors;
     }
   }
 }

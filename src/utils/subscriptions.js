@@ -13,8 +13,17 @@ export function buildImportUrl(url, client, name = "SubGraft") {
   }[client];
 }
 
+const MAX_DATE_MS = 8.64e15;
+
+function normalizeExpireMs(raw) {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const ms = value >= 1e12 ? value : value * 1000;
+  return Number.isFinite(ms) && ms <= MAX_DATE_MS ? ms : 0;
+}
+
 export function sourceStats(source, now = Date.now(), locale = getLocale()) {
-  const info = source.info || {};
+  const info = source?.info || {};
   const bytes = (value) => {
     if (value >= 1024 ** 5) return (value / 1024 ** 5).toFixed(1) + " PB";
     if (value >= 1024 ** 4) return (value / 1024 ** 4).toFixed(1) + " TB";
@@ -26,13 +35,13 @@ export function sourceStats(source, now = Date.now(), locale = getLocale()) {
   const quotaBytes = (value) => value >= 1024 ** 3 || value < 1024 ** 2
     ? bytes(value)
     : (value / 1024 ** 2).toFixed(0) + " MB";
-  const remaining = Number.isFinite(info.total)
-    ? Math.max(0, info.total - (info.upload || 0) - (info.download || 0))
+  const total = Number.isFinite(info.total) && info.total >= 0 ? info.total : null;
+  const upload = Number.isFinite(info.upload) && info.upload >= 0 ? info.upload : null;
+  const download = Number.isFinite(info.download) && info.download >= 0 ? info.download : null;
+  const remaining = total !== null
+    ? Math.max(0, total - (upload ?? 0) - (download ?? 0))
     : null;
-  const rawExpire = Number(info.expire);
-  const expireMs = Number.isFinite(rawExpire) && rawExpire > 0
-    ? (rawExpire >= 1e12 ? rawExpire : rawExpire * 1000)
-    : 0;
+  const expireMs = normalizeExpireMs(info.expire);
   const expiry = expireMs
     ? Math.ceil((expireMs - now) / 86400000)
     : null;
@@ -41,9 +50,9 @@ export function sourceStats(source, now = Date.now(), locale = getLocale()) {
     traffic:
       remaining === null
         ? "—"
-        : `${quotaBytes(remaining)} / ${quotaBytes(info.total)}`,
-    upload: Number.isFinite(info.upload) ? bytes(info.upload) : null,
-    download: Number.isFinite(info.download) ? bytes(info.download) : null,
+        : `${quotaBytes(remaining)} / ${quotaBytes(total)}`,
+    upload: upload !== null ? bytes(upload) : null,
+    download: download !== null ? bytes(download) : null,
     expiry:
       expiry === null
         ? "—"
@@ -56,9 +65,9 @@ export function sourceStats(source, now = Date.now(), locale = getLocale()) {
             : `${expiry} 天后到期`,
     expired: expiry !== null && expiry <= 0,
     percent:
-      remaining === null || !info.total
+      remaining === null || !total
         ? null
-        : Math.min(100, (remaining / info.total) * 100),
+        : Math.min(100, (remaining / total) * 100),
   };
 }
 
@@ -89,10 +98,7 @@ export function sourceDates(source, locale = getLocale()) {
       ? fallback
       : formatter.format(date);
   };
-  const rawExpire = Number(source.info?.expire);
-  const expireMs = Number.isFinite(rawExpire) && rawExpire > 0
-    ? (rawExpire >= 1e12 ? rawExpire : rawExpire * 1000)
-    : 0;
+  const expireMs = normalizeExpireMs(source?.info?.expire);
   return {
     updated: format(source.updatedAt, tx("尚未更新", "Not updated", locale)),
     expires: format(expireMs, tx("未提供", "Not provided", locale)),

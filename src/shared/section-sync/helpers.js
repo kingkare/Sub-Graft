@@ -1,4 +1,4 @@
-import { SUBSCRIPTION_ALL_ID } from "../model.js";
+import { SUBSCRIPTION_ALL_ID, entryStateKey, isEntryEnabled, lines } from "../model.js";
 import { groupIncludedSubscriptions, matchGroupNodes } from "../compiler/shared.js";
 
 export const listStr = (v, sep = "\n") =>
@@ -95,10 +95,195 @@ export function canonicalEqual(a, b) {
   return ka.every((k, i) => k === kb[i] && canonicalEqual(a[k], b[k]));
 }
 
-export function preserveOmittedGroups(prevGroups = [], nextGroups = [], baselineGroupNames = null) {
+export function clearEntryDisabled(config, kind, item, index = 0) {
+  if (!config?.entryEnabled) return;
+  const key = entryStateKey(kind, item, index);
+  if (Object.hasOwn(config.entryEnabled, key)) {
+    delete config.entryEnabled[key];
+  }
+}
+
+export function createEntryMatcher(config, kind, prevList = []) {
+  const entries = (prevList || []).map((item, index) => ({
+    item,
+    index,
+    enabled: isEntryEnabled(config, kind, item, index),
+    used: false,
+  }));
+  const disabledCount = entries.reduce((count, e) => count + (e.enabled ? 0 : 1), 0);
+  const trackedIndex = new WeakMap();
+  const prevIndexById = new Map();
+  for (const e of entries) {
+    if (e.item?.id && !prevIndexById.has(e.item.id)) {
+      prevIndexById.set(e.item.id, e.index);
+    }
+  }
+
+  function consume(entry) {
+    if (!entry) return null;
+    entry.used = true;
+    if (!entry.enabled) clearEntryDisabled(config, kind, entry.item, entry.index);
+    return entry;
+  }
+
+  function take(predicate) {
+    let entry = entries.find((e) => !e.used && e.enabled && predicate(e.item));
+    if (!entry) {
+      entry = entries.find((e) => !e.used && !e.enabled && predicate(e.item));
+    }
+    return consume(entry);
+  }
+
+  function takeActiveAt(activePos) {
+    let seen = 0;
+    for (const e of entries) {
+      if (!e.enabled) continue;
+      if (seen === activePos) {
+        return e.used ? null : consume(e);
+      }
+      seen++;
+    }
+    return null;
+  }
+
+  function track(nextItem, matchedEntry) {
+    if (nextItem && typeof nextItem === "object" && matchedEntry) {
+      trackedIndex.set(nextItem, matchedEntry.index);
+    }
+    return nextItem;
+  }
+
+  function getPrevIndex(item) {
+    if (item && typeof item === "object") {
+      if (trackedIndex.has(item)) return trackedIndex.get(item);
+      if (item.id && prevIndexById.has(item.id)) return prevIndexById.get(item.id);
+    }
+    return -1;
+  }
+
+  function preserveDisabled(nextList = []) {
+    if (!disabledCount) return nextList;
+    const remainingDisabled = entries.filter((e) => !e.used && !e.enabled);
+    if (!remainingDisabled.length) return nextList;
+
+    const result = [...nextList];
+    for (const entry of remainingDisabled) {
+      let insertAt = -1;
+      for (let i = entry.index + 1; i < entries.length; i++) {
+        const pos = result.findIndex((item) => getPrevIndex(item) === i);
+        if (pos >= 0) {
+          insertAt = pos;
+          break;
+        }
+      }
+      if (insertAt < 0) {
+        for (let i = entry.index - 1; i >= 0; i--) {
+          const pos = result.findIndex((item) => getPrevIndex(item) === i);
+          if (pos >= 0) {
+            insertAt = pos + 1;
+            break;
+          }
+          if (entries[i].enabled) break;
+        }
+      }
+      if (insertAt < 0) {
+        insertAt = entry.index === 0 ? 0 : result.length;
+      }
+      const cloned = structuredClone(entry.item);
+      trackedIndex.set(cloned, entry.index);
+      result.splice(insertAt, 0, cloned);
+    }
+
+    if (config?.entryEnabled) {
+      const indexKeyMoves = [];
+      for (const entry of remainingDisabled) {
+        const usesIndexKey =
+          !(entry.item && typeof entry.item === "object" && (entry.item.id ?? entry.item.tag) !== undefined);
+        if (!usesIndexKey) continue;
+        const oldKey = entryStateKey(kind, entry.item, entry.index);
+        if (config.entryEnabled[oldKey] === false) {
+          const newIdx = result.findIndex((item) => getPrevIndex(item) === entry.index);
+          const newKey = entryStateKey(kind, entry.item, newIdx);
+          if (newIdx >= 0 && newKey !== oldKey) {
+            indexKeyMoves.push([oldKey, newKey]);
+          }
+        }
+      }
+      for (const [oldKey] of indexKeyMoves) delete config.entryEnabled[oldKey];
+      for (const [, newKey] of indexKeyMoves) config.entryEnabled[newKey] = false;
+    }
+
+    return result;
+  }
+
+  return { take, takeActiveAt, track, preserveDisabled };
+}
+
+export function syncTextLineEntries(config, kind, prevText, nextText) {
+  const prevItems = lines(prevText);
+  if (!prevItems.length) return nextText;
+  const disabledEntries = [];
+  for (let i = 0; i < prevItems.length; i++) {
+    if (!isEntryEnabled(config, kind, prevItems[i], i)) {
+      disabledEntries.push({ value: prevItems[i], index: i });
+    }
+  }
+  if (!disabledEntries.length) return nextText;
+
+  const nextItems = lines(nextText);
+  const nextSet = new Set(nextItems);
+  const remainingDisabled = [];
+  for (const entry of disabledEntries) {
+    if (nextSet.has(entry.value)) {
+      clearEntryDisabled(config, kind, entry.value, entry.index);
+    } else {
+      remainingDisabled.push(entry);
+    }
+  }
+  if (!remainingDisabled.length) return nextText;
+
+  const result = [...nextItems];
+  for (const entry of remainingDisabled) {
+    let insertAt = -1;
+    for (let i = entry.index + 1; i < prevItems.length; i++) {
+      const pos = result.indexOf(prevItems[i]);
+      if (pos >= 0) {
+        insertAt = pos;
+        break;
+      }
+    }
+    if (insertAt < 0) {
+      for (let i = entry.index - 1; i >= 0; i--) {
+        const pos = result.indexOf(prevItems[i]);
+        if (pos >= 0) {
+          insertAt = pos + 1;
+          break;
+        }
+        if (isEntryEnabled(config, kind, prevItems[i], i)) break;
+      }
+    }
+    if (insertAt < 0) {
+      insertAt = entry.index === 0 ? 0 : result.length;
+    }
+    result.splice(insertAt, 0, entry.value);
+  }
+
+  const nextStr = String(nextText ?? "");
+  const prevStr = String(prevText ?? "");
+  const useComma =
+    (/,/.test(nextStr) && !/\n/.test(nextStr)) ||
+    (!/\n/.test(nextStr) && /,/.test(prevStr) && !/\n/.test(prevStr));
+  return result.join(useComma ? ", " : "\n");
+}
+
+export function preserveOmittedGroups(prevGroups = [], nextGroups = [], baselineGroupNames = null, config = null) {
   if (!baselineGroupNames || !prevGroups.length) return nextGroups;
   const omitted = prevGroups.filter(
-    (g) => g?.omitWhenEmpty && g.name && !baselineGroupNames.has(g.name),
+    (g, idx) =>
+      (!config || isEntryEnabled(config, "groups", g, idx)) &&
+      g?.omitWhenEmpty &&
+      g.name &&
+      !baselineGroupNames.has(g.name),
   );
   if (!omitted.length) return nextGroups;
   const omittedNames = new Set(omitted.map((g) => g.name));

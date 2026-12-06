@@ -880,8 +880,140 @@ export function defaultClient(id) {
   };
 }
 
+const SINGBOX_ANCHOR_ACTION_KEYS = {
+  sniff: new Set(["action", "sniffer", "timeout"]),
+  "hijack-dns": new Set(["action"]),
+  resolve: new Set(["action", "server", "strategy"]),
+  reject: new Set(["action", "method", "no_drop"]),
+  bypass: new Set(["action", "outbound"]),
+  "route-options": new Set([
+    "action",
+    "override_address",
+    "override_port",
+    "network_strategy",
+    "fallback_delay",
+    "udp_timeout",
+  ]),
+};
+const SINGBOX_ANCHOR_MATCH_KEYS = new Set([
+  "domain",
+  "domain_suffix",
+  "domain_keyword",
+  "domain_regex",
+  "ip_cidr",
+  "process_name",
+  "port",
+  "network",
+  "protocol",
+  "clash_mode",
+]);
+
+function singboxAnchorToRule(rule) {
+  if (!rule || typeof rule !== "object" || Array.isArray(rule)) return null;
+  const action = typeof rule.action === "string" ? rule.action.trim() : "";
+  const allowedActionKeys = action ? SINGBOX_ANCHOR_ACTION_KEYS[action] : null;
+  if (allowedActionKeys && rule.type !== "logical") {
+    const nonActionKeys = Object.keys(rule).filter(
+      (k) => rule[k] !== undefined && !allowedActionKeys.has(k),
+    );
+    const listJoin = (v) =>
+      Array.isArray(v) ? v.map(String).join("\n") : v == null ? "" : String(v);
+    const actionFields = {
+      action,
+      policy:
+        action === "reject"
+          ? "REJECT"
+          : rule.outbound
+            ? String(rule.outbound).trim()
+            : "",
+      ...(rule.method ? { rejectMethod: String(rule.method) } : {}),
+      ...(rule.no_drop ? { noDrop: true } : {}),
+      ...(rule.sniffer !== undefined ? { sniffer: listJoin(rule.sniffer) } : {}),
+      ...(rule.timeout ? { actionTimeout: String(rule.timeout) } : {}),
+      ...(rule.server ? { resolveServer: String(rule.server) } : {}),
+      ...(rule.strategy ? { resolveStrategy: String(rule.strategy) } : {}),
+      ...(rule.override_address ? { overrideAddress: String(rule.override_address) } : {}),
+      ...(rule.override_port !== undefined ? { overridePort: Number(rule.override_port) || "" } : {}),
+      ...(rule.network_strategy ? { networkStrategy: String(rule.network_strategy) } : {}),
+      ...(rule.fallback_delay ? { fallbackDelay: String(rule.fallback_delay) } : {}),
+      ...(rule.udp_timeout ? { udpTimeout: String(rule.udp_timeout) } : {}),
+    };
+    if (nonActionKeys.length === 0) {
+      return {
+        ...newRule(),
+        id: uid(),
+        name: "",
+        type: "all",
+        values: "",
+        sources: [],
+        ...actionFields,
+      };
+    }
+    if (
+      nonActionKeys.length === 1 &&
+      SINGBOX_ANCHOR_MATCH_KEYS.has(nonActionKeys[0]) &&
+      (nonActionKeys[0] !== "clash_mode" || typeof rule.clash_mode === "string")
+    ) {
+      const key = nonActionKeys[0];
+      const vals = listJoin(rule[key]);
+      return {
+        ...newRule(),
+        id: uid(),
+        name: vals.split("\n").join(" / "),
+        type: key,
+        values: vals,
+        sources: [],
+        ...actionFields,
+      };
+    }
+  }
+  return {
+    ...newRule(),
+    id: uid(),
+    name: "",
+    type: "custom",
+    values: JSON.stringify(rule, null, 2),
+    sources: [],
+    policy: "DIRECT",
+  };
+}
+
+export function migrateSingboxNativeRouteAnchors(config) {
+  if (!config || typeof config !== "object") return config;
+  const anchors = config.nativeRouteAnchors;
+  delete config.nativeRouteAnchors;
+  if (!Array.isArray(anchors) || !anchors.length) return config;
+  const existingRules = Array.isArray(config.rules) ? config.rules : [];
+  const enabledCount = existingRules.filter((r) => r?.enabled !== false).length;
+  const byPos = new Map();
+  for (const anchor of anchors) {
+    if (!anchor || typeof anchor !== "object" || !anchor.rule) continue;
+    const rule = singboxAnchorToRule(anchor.rule);
+    if (!rule) continue;
+    const pos = Math.min(Math.max(0, Number(anchor.after) || 0), enabledCount);
+    const bucket = byPos.get(pos) || [];
+    bucket.push(rule);
+    byPos.set(pos, bucket);
+  }
+  const merged = [];
+  const pushAt = (pos) => {
+    for (const r of byPos.get(pos) || []) merged.push(r);
+  };
+  let enabledIdx = 0;
+  pushAt(0);
+  for (const r of existingRules) {
+    merged.push(r);
+    if (r?.enabled !== false) {
+      enabledIdx++;
+      pushAt(enabledIdx);
+    }
+  }
+  config.rules = merged;
+  return config;
+}
+
 export function hydratePresetConfig(raw, mode = "simple") {
-  const config = structuredClone(raw);
+  const config = migrateSingboxNativeRouteAnchors(structuredClone(raw));
   for (const entries of [
     config.rules,
     config.groups,

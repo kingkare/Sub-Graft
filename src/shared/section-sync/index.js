@@ -1,6 +1,6 @@
 import YAML from "yaml";
 import { getLocale } from "../i18n.js";
-import { excludesSubscriptionNodes, usesRemoteSubscriptions } from "../model.js";
+import { excludesSubscriptionNodes, isEntryEnabled, usesRemoteSubscriptions } from "../model.js";
 import {
   configSectionHasKey,
   isObjectConfig,
@@ -195,10 +195,84 @@ function serializeSectionSlice(client, slice) {
   );
 }
 
+const SINGBOX_LIST_RULE_KEYS = new Set([
+  "domain",
+  "domain_suffix",
+  "domain_keyword",
+  "domain_regex",
+  "ip_cidr",
+  "rule_set",
+  "protocol",
+  "network",
+  "process_name",
+  "query_type",
+  "port",
+  "port_range",
+  "sniffer",
+  "answer",
+]);
+
+function normalizeSingboxRuleList(rules) {
+  if (!Array.isArray(rules)) return rules;
+  return rules.map((rule) => {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) return rule;
+    const out = { ...rule };
+    for (const key of SINGBOX_LIST_RULE_KEYS) {
+      if (out[key] !== undefined && !Array.isArray(out[key])) {
+        out[key] = [out[key]];
+      }
+    }
+    return out;
+  });
+}
+
+function normalizeCommaSpacingLine(line) {
+  if (typeof line !== "string" || line.includes("\"") || line.includes("'")) return line;
+  return line.split(",").map((part) => part.trim()).join(",");
+}
+
+function normalizeSectionForCompare(client, sec, value) {
+  if (!value || typeof value !== "object") return value;
+  if (client === "singbox") {
+    if (sec === "rules" && value.route && Array.isArray(value.route.rules)) {
+      return {
+        ...value,
+        route: { ...value.route, rules: normalizeSingboxRuleList(value.route.rules) },
+      };
+    }
+    if (sec === "dns" && value.dns && Array.isArray(value.dns.rules)) {
+      return {
+        ...value,
+        dns: { ...value.dns, rules: normalizeSingboxRuleList(value.dns.rules) },
+      };
+    }
+    return value;
+  }
+  if (client === "clash" && sec === "rules" && Array.isArray(value.rules)) {
+    return {
+      ...value,
+      rules: value.rules.map(normalizeCommaSpacingLine),
+    };
+  }
+  if (!isObjectConfig(client) && sec === "rules") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      const low = k.toLowerCase();
+      if ((low === "rule" || low === "filter_local") && Array.isArray(v)) {
+        out[k] = v.map(normalizeCommaSpacingLine);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
 function syncOneSection(client, sec, parsed, next, remoteSubscriptions, groupOptions, compiledBalancers) {
   if (client === "clash") syncClash(sec, parsed, next, remoteSubscriptions, groupOptions);
   else if (client === "singbox") syncSingbox(sec, parsed, next, groupOptions);
-  else if (client === "xray") syncXray(sec, parsed, next, compiledBalancers);
+  else if (client === "xray") syncXray(sec, parsed, next, compiledBalancers, groupOptions);
   else syncIni(client, sec, parsed, next, remoteSubscriptions, groupOptions);
 }
 
@@ -233,6 +307,11 @@ export function syncSectionToConfig(
   const explicitMode = options.mode === "template" || options.mode === "full" ? options.mode : undefined;
 
   if (fullConfigSections.has(section)) {
+    const fullOverrideKeys = Object.keys(next.sectionOverrides || {}).filter((key) =>
+      fullConfigSections.has(key),
+    );
+    const hasFullOverride = fullOverrideKeys.length > 0;
+
     let baselineParsed = null;
     if (typeof options.baselineText === "string" && options.baselineText.trim()) {
       try {
@@ -243,18 +322,23 @@ export function syncSectionToConfig(
     }
 
     const sections = isObjectConfig(client) ? OBJECT_SECTIONS : INI_SECTIONS;
-    const changedSections = baselineParsed
-      ? sections.filter(
-          (sec) =>
-            !canonicalEqual(
-              sliceParsedSection(client, parsed, sec),
-              sliceParsedSection(client, baselineParsed, sec),
-            ),
-        )
-      : [...sections];
+    const changedSections =
+      !hasFullOverride && baselineParsed
+        ? sections.filter(
+            (sec) =>
+              !canonicalEqual(
+                sliceParsedSection(client, parsed, sec),
+                sliceParsedSection(client, baselineParsed, sec),
+              ),
+          )
+        : [...sections];
 
     if (!changedSections.length) {
       return { errors: [], config: next, exactMatch: true, changedSections: [] };
+    }
+
+    if (hasFullOverride && next.sectionOverrides) {
+      for (const key of fullOverrideKeys) delete next.sectionOverrides[key];
     }
 
     const extraNodeNames = extractExtraNodes(client, baselineParsed, currentConfig);
@@ -262,7 +346,13 @@ export function syncSectionToConfig(
     const omittedGroupNames = new Set(
       baselineGroupNames
         ? (currentConfig.groups || [])
-            .filter((g) => g?.omitWhenEmpty && g.name && !baselineGroupNames.has(g.name))
+            .filter(
+              (g, idx) =>
+                isEntryEnabled(currentConfig, "groups", g, idx) &&
+                g?.omitWhenEmpty &&
+                g.name &&
+                !baselineGroupNames.has(g.name),
+            )
             .map((g) => g.name)
         : [],
     );
@@ -305,7 +395,10 @@ export function syncSectionToConfig(
             normalizeGroupsForCompare(client, parsedSlice, extraNodeNames, omittedGroupNames),
           );
         } else {
-          secExact = canonicalEqual(expected, parsedSlice);
+          secExact = canonicalEqual(
+            normalizeSectionForCompare(client, sec, expected),
+            normalizeSectionForCompare(client, sec, parsedSlice),
+          );
         }
       }
       if (secExact) {
@@ -358,10 +451,16 @@ export function syncSectionToConfig(
     if (!compiled.errors.length) {
       const extracted = extractConfigSection(compiled, client, section);
       if (isObjectConfig(client)) {
-        exactMatch = canonicalEqual(extracted.config || {}, parsed);
+        exactMatch = canonicalEqual(
+          normalizeSectionForCompare(client, section, extracted.config || {}),
+          normalizeSectionForCompare(client, section, parsed),
+        );
       } else {
         const expected = parseIni(extracted.text || "");
-        exactMatch = canonicalEqual(expected, parsed);
+        exactMatch = canonicalEqual(
+          normalizeSectionForCompare(client, section, expected),
+          normalizeSectionForCompare(client, section, parsed),
+        );
       }
     }
   } catch {

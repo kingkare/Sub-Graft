@@ -53,7 +53,16 @@ const policyAddPos = computed(() =>
   store.addPosition("dns.policies", d.value.policies.length, 0),
 );
 const policyEntries = computed(() =>
-  withAddRow(d.value.policies, policyAddPos.value, (r) => r.id),
+  withAddRow(d.value.policies, policyAddPos.value, (r) => r.id).map((entry) => {
+    if (entry.isAdd) return entry;
+    const item = entry.item;
+    return {
+      ...entry,
+      displayName: ruleDisplayName(item, "clash", "dns.policies", locale.value),
+      targetBadge: item.servers ? item.servers.split(/\r?\n/)[0] : "",
+      enabled: isEntryEnabled(c.value, "dns.policies", item, entry.idx),
+    };
+  }),
 );
 
 const resolverGroups = computed(() => [
@@ -139,16 +148,16 @@ const resolverCounts = computed(() =>
                 v-else
                 kind="dns.policies"
                 :item-id="entry.item.id"
-                :name="ruleDisplayName(entry.item, 'clash', 'dns.policies', locale)"
+                :name="entry.displayName"
                 :preview="entry.item.domains"
-                :target-badge="entry.item.servers ? entry.item.servers.split(/\r?\n/)[0] : ''"
-                :disabled="!isEntryEnabled(c, 'dns.policies', entry.item, entry.idx)"
+                :target-badge="entry.targetBadge"
+                :disabled="!entry.enabled"
                 sort-zone="dns.policies"
                 :sort-index="entry.idx"
               >
                 <template #controls>
                   <UiSwitch
-                    :model-value="isEntryEnabled(c, 'dns.policies', entry.item, entry.idx)"
+                    :model-value="entry.enabled"
                     :label="t('启用条目', 'Enable entry')"
                     @update:model-value="store.toggleEntryEnabled('dns.policies', entry.item, entry.idx, $event)"
                   />

@@ -679,16 +679,27 @@ export function useDragSort(onCommit) {
       }
     }
 
-    if (changed && onCommit) {
-      dragSortState.isCommitting = true;
-      document.body.classList.add("is-drag-committing");
-      onCommit(activeDrag.zone, commitFrom, commitTo, commitMeta);
-    }
-
     const releaseCommitFlag = () => {
       dragSortState.isCommitting = false;
       document.body.classList.remove("is-drag-committing");
     };
+
+    if (changed && onCommit) {
+      dragSortState.isCommitting = true;
+      document.body.classList.add("is-drag-committing");
+      let committed = false;
+      try {
+        onCommit(activeDrag.zone, commitFrom, commitTo, commitMeta);
+        committed = true;
+      } finally {
+        if (!committed) {
+          if (activeDrag.isGrid) cancelGridAnimations();
+          floatingEl?.remove();
+          card?.classList.remove("is-drag-source");
+          releaseCommitFlag();
+        }
+      }
+    }
 
     if (!shouldAnimate) {
       floatingEl?.remove();
@@ -724,6 +735,8 @@ export function useDragSort(onCommit) {
           commitRafId = 0;
           releaseCommitFlag();
         });
+      } else if (changed) {
+        releaseCommitFlag();
       }
 
       if (settleCancelled || !card.isConnected || !floatingEl.isConnected) {

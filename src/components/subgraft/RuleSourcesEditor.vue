@@ -20,7 +20,7 @@ const configured = computed(() => new Map(configuredRuleSources(store.cfg.value)
   .filter((file) => /^https?:\/\//i.test(file.url) && compatible(file, client.value))
   .map((file) => [file.url, file])));
 const text = computed(() => files.value.map((file) =>
-  canRename.value ? `${file.url} ${sourceLabel(file)}` : file.url,
+  canRename.value && file.tag ? `${file.url} ${file.tag}` : file.url,
 ).join("\n"));
 
 const items = computed(() => {
@@ -60,7 +60,8 @@ function parseText(value) {
   for (const [index, raw] of value.split(/\r?\n/).entries()) {
     const line = raw.trim();
     if (!line) continue;
-    const [, url, tag] = line.match(/^(\S+)(?:\s+(.*))?$/s);
+    const [, url, rawTag] = line.match(/^(\S+)(?:\s+(.*))?$/s);
+    const tag = rawTag?.trim() || "";
     const originals = textFiles.get(url) || [];
     const count = counts.get(url) || 0;
     if (count >= Math.max(originals.length, 1)) {
@@ -72,7 +73,9 @@ function parseText(value) {
     }
     counts.set(url, count + 1);
     const current = byUrl.get(url);
-    const match = current?.findIndex((file) => sourceLabel(file) === tag) ?? -1;
+    const match = current?.findIndex((file) =>
+      canRename.value ? (file.tag || "") === tag : true,
+    ) ?? -1;
     const file = match >= 0
       ? current.splice(match, 1)[0]
       : current?.shift() || originals[count] || configured.value.get(url);
@@ -90,7 +93,20 @@ function parseText(value) {
           : `第 ${index + 1} 行只填写规则集地址。`,
       );
     }
-    next.push(canRename.value && tag && tag !== sourceLabel(file) ? { ...file, tag } : file);
+    if (!canRename.value) {
+      next.push(file);
+    } else if (!tag) {
+      if (Object.hasOwn(file, "tag") && file.tag !== undefined) {
+        const { tag: _removed, ...rest } = file;
+        next.push(rest);
+      } else {
+        next.push(file);
+      }
+    } else if (tag !== (file.tag || "")) {
+      next.push({ ...file, tag });
+    } else {
+      next.push(file);
+    }
   }
   return next;
 }
@@ -114,7 +130,7 @@ function removeFile(index) {
     :sort-zone="`rule-sources:${rule.id}`"
     :empty-label="t('尚未选择规则集。', 'No rulesets selected yet.')"
     :text="text"
-    :text-hint="canRename ? t('每行一个已添加的规则集地址，地址后用空格分隔标签。', 'One added ruleset URL per line, followed by a space and optional tag.') : t('每行一个已添加的规则集地址。', 'One added ruleset URL per line.')"
+    :text-hint="canRename ? t('每行一个已添加的规则集地址，地址后可用空格分隔可选标签。', 'One added ruleset URL per line, followed by a space and optional tag.') : t('每行一个已添加的规则集地址。', 'One added ruleset URL per line.')"
     :parse-text="parseText"
     @text-open="rememberTextFiles"
     @edit="editFiles"

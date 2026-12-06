@@ -117,7 +117,10 @@ export function formatIniRemoteProxyLine(entry, client, locale = getLocale()) {
   const enabled = opt.enabled === false ? "false" : "true";
 
   if (q) {
-    const parts = [line(entry.url, "远程订阅地址", "Remote subscription URL"), "tag=" + entry.tag];
+    const parts = [
+      line(entry.url, "远程订阅地址", "Remote subscription URL").replaceAll(",", "%2C"),
+      "tag=" + entry.tag,
+    ];
     if (optInt(opt.updateInterval) !== undefined) {
       parts.push("update-interval=" + optInt(opt.updateInterval));
     }
@@ -147,7 +150,9 @@ export function formatIniRemoteProxyLine(entry, client, locale = getLocale()) {
     return parts.join(", ");
   }
 
-  const parts = [line(entry.url, "远程订阅地址", "Remote subscription URL")];
+  const parts = [
+    line(entry.url, "远程订阅地址", "Remote subscription URL").replaceAll(",", "%2C"),
+  ];
   if (triBool(opt.udp) !== undefined) parts.push("udp=" + triBool(opt.udp));
   if (triBool(opt.fastOpen) !== undefined) parts.push("fast-open=" + triBool(opt.fastOpen));
   if (triBool(opt.vmessAead) !== undefined) parts.push("vmess-aead=" + triBool(opt.vmessAead));
@@ -448,7 +453,7 @@ export function iniConfig(
   const native = localNodes.map((n) => n._native || "").filter(Boolean);
   if (native.length !== localNodes.length)
     throw sectionError(
-      "convert",
+      "subscriptions",
       tx(
         "节点格式不匹配，请为当前客户端重新获取",
         "Node format mismatch; please re-fetch nodes for the current client",
@@ -464,6 +469,7 @@ export function iniConfig(
     c.remoteProviders,
     locale,
   );
+  const activeRemoteProxies = remoteProxies.filter((entry) => entry.options?.enabled !== false);
   const remoteFilters = [];
   const groups = [];
   const activeGroupByName = new Map(c.groups.map((group) => [group.name, group]));
@@ -476,7 +482,7 @@ export function iniConfig(
     const baseFilterTag = String(compiledGroup.filterTag || "").trim() || ("SubGraft-Filter-" + (idx + 1));
     const groupOptions = {
       mode,
-      remote: remoteProxies,
+      remote: activeRemoteProxies,
       addLoonFilter: (value) => remoteFilters.push(active ? value : "# " + value),
       filterTag: availableTag(baseFilterTag),
       locale,

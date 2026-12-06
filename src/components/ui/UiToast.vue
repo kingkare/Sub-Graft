@@ -7,6 +7,7 @@ const props = defineProps({
   visible: { type: Boolean, default: false },
   message: { type: String, default: "" },
   actions: { type: Array, default: () => [] },
+  chromeHidden: { type: Boolean, default: false },
 });
 const emit = defineEmits(["dismiss"]);
 const { t } = useI18n();
@@ -68,7 +69,10 @@ onBeforeUnmount(() => {
     role="status"
     aria-live="polite"
     :class="[
-      'fixed inset-auto bottom-6 left-1/2 z-[10000] m-0 flex max-w-[90vw] -translate-x-1/2 items-center gap-1 rounded-xl border border-line bg-popover py-2 pr-2 pl-3.5 text-sm/5 font-medium text-ink-strong shadow-elevated transition-[opacity,transform] duration-200 ease-subgraft max-md:bottom-[calc(78px+env(safe-area-inset-bottom))]',
+      'fixed inset-auto bottom-6 left-1/2 z-[10000] m-0 flex max-w-[90vw] -translate-x-1/2 items-center gap-1 rounded-xl border border-line bg-popover py-2 pr-2 pl-3.5 text-sm/5 font-medium text-ink-strong shadow-elevated transition-[opacity,transform,bottom] duration-200 ease-subgraft',
+      chromeHidden
+        ? 'max-md:bottom-[calc(16px+env(safe-area-inset-bottom))]'
+        : 'max-md:bottom-[calc(70px+env(safe-area-inset-bottom))]',
       active ? 'pointer-events-auto' : 'pointer-events-none',
       active ? 'translate-y-0 opacity-100' : 'translate-y-1.5 opacity-0',
     ]"

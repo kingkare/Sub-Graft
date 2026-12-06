@@ -121,15 +121,11 @@ function skipJsonWsAndBlockComments(line, start) {
   return i;
 }
 
-function tokenizeJson(lines) {
-  const result = [];
-  let inBlockComment = false;
-
-  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-    const line = lines[lineIdx];
-    const len = line.length;
-    const tokens = [];
-    let i = 0;
+function tokenizeJsonLine(line, prevState = false) {
+  let inBlockComment = Boolean(prevState);
+  const len = line.length;
+  const tokens = [];
+  let i = 0;
 
     while (i < len) {
       if (inBlockComment) {
@@ -249,10 +245,7 @@ function tokenizeJson(lines) {
       i = end;
     }
 
-    result.push(tokens);
-  }
-
-  return result;
+  return { tokens, state: inBlockComment };
 }
 
 function findYamlMappingColon(line, start) {
@@ -436,113 +429,112 @@ function tokenizeYamlValue(line, start, tokens, allowRuleHead, initialFlowDepth 
   return { startsBlockScalar, flowDepth };
 }
 
-function tokenizeYaml(lines) {
-  const result = [];
+function packYamlState(blockIndent, flowDepth) {
+  return blockIndent === -1 && flowDepth === 0
+    ? "-1:0"
+    : `${blockIndent}:${flowDepth}`;
+}
+
+function tokenizeYamlLine(line, prevState = "-1:0") {
   let blockIndent = -1;
   let flowDepth = 0;
-
-  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-    const line = lines[lineIdx];
-    const len = line.length;
-    const tokens = [];
-
-    const firstNonWs = skipWs(line, 0);
-    if (firstNonWs === len) {
-      pushToken(tokens, "plain", line);
-      result.push(tokens);
-      continue;
+  if (prevState && prevState !== "-1:0") {
+    const sep = prevState.indexOf(":");
+    if (sep > 0) {
+      blockIndent = Number(prevState.slice(0, sep));
+      flowDepth = Number(prevState.slice(sep + 1));
     }
+  }
+  const len = line.length;
+  const tokens = [];
 
-    if (blockIndent >= 0) {
-      if (firstNonWs > blockIndent) {
-        pushToken(tokens, "plain", line.slice(0, firstNonWs));
-        pushToken(tokens, "string", line.slice(firstNonWs));
-        result.push(tokens);
-        continue;
-      }
-      blockIndent = -1;
-    }
-
-    let i = firstNonWs;
-    if (i > 0) pushToken(tokens, "plain", line.slice(0, i));
-
-    if (line[i] === "#") {
-      pushToken(tokens, "comment", line.slice(i));
-      result.push(tokens);
-      continue;
-    }
-
-    if (
-      (line.startsWith("---", i) || line.startsWith("...", i)) &&
-      (i + 3 === len || isWs(line[i + 3]))
-    ) {
-      flowDepth = 0;
-      pushToken(tokens, "section", line.slice(i, i + 3));
-      i += 3;
-      if (i < len) {
-        const state = tokenizeYamlValue(line, i, tokens, false, flowDepth);
-        flowDepth = state.flowDepth;
-      }
-      result.push(tokens);
-      continue;
-    }
-
-    if (flowDepth > 0) {
-      const state = tokenizeYamlValue(line, i, tokens, false, flowDepth);
-      flowDepth = state.flowDepth;
-      result.push(tokens);
-      continue;
-    }
-
-    let hadListDash = false;
-    while (
-      i < len &&
-      line[i] === "-" &&
-      (i + 1 === len || isWs(line[i + 1]))
-    ) {
-      hadListDash = true;
-      pushToken(tokens, "punct", "-");
-      i++;
-      const next = skipWs(line, i);
-      if (next > i) {
-        pushToken(tokens, "plain", line.slice(i, next));
-        i = next;
-      }
-    }
-
-    if (i >= len) {
-      result.push(tokens);
-      continue;
-    }
-
-    if (line[i] === "#") {
-      pushToken(tokens, "comment", line.slice(i));
-      result.push(tokens);
-      continue;
-    }
-
-    const colonIdx = findYamlMappingColon(line, i);
-    if (colonIdx >= 0) {
-      let keyEnd = colonIdx;
-      while (keyEnd > i && isWs(line[keyEnd - 1])) keyEnd--;
-      pushToken(tokens, "key", line.slice(i, keyEnd));
-      if (colonIdx > keyEnd) {
-        pushToken(tokens, "plain", line.slice(keyEnd, colonIdx));
-      }
-      pushToken(tokens, "punct", ":");
-      const state = tokenizeYamlValue(line, colonIdx + 1, tokens, false, flowDepth);
-      flowDepth = state.flowDepth;
-      if (state.startsBlockScalar) blockIndent = firstNonWs;
-    } else {
-      const state = tokenizeYamlValue(line, i, tokens, hadListDash, flowDepth);
-      flowDepth = state.flowDepth;
-      if (state.startsBlockScalar) blockIndent = firstNonWs;
-    }
-
-    result.push(tokens);
+  const firstNonWs = skipWs(line, 0);
+  if (firstNonWs === len) {
+    pushToken(tokens, "plain", line);
+    return { tokens, state: packYamlState(blockIndent, flowDepth) };
   }
 
-  return result;
+  if (blockIndent >= 0) {
+    if (firstNonWs > blockIndent) {
+      pushToken(tokens, "plain", line.slice(0, firstNonWs));
+      pushToken(tokens, "string", line.slice(firstNonWs));
+      return { tokens, state: packYamlState(blockIndent, flowDepth) };
+    }
+    blockIndent = -1;
+  }
+
+  let i = firstNonWs;
+  if (i > 0) pushToken(tokens, "plain", line.slice(0, i));
+
+  if (line[i] === "#") {
+    pushToken(tokens, "comment", line.slice(i));
+    return { tokens, state: packYamlState(blockIndent, flowDepth) };
+  }
+
+  if (
+    (line.startsWith("---", i) || line.startsWith("...", i)) &&
+    (i + 3 === len || isWs(line[i + 3]))
+  ) {
+    flowDepth = 0;
+    pushToken(tokens, "section", line.slice(i, i + 3));
+    i += 3;
+    if (i < len) {
+      const state = tokenizeYamlValue(line, i, tokens, false, flowDepth);
+      flowDepth = state.flowDepth;
+    }
+    return { tokens, state: packYamlState(blockIndent, flowDepth) };
+  }
+
+  if (flowDepth > 0) {
+    const state = tokenizeYamlValue(line, i, tokens, false, flowDepth);
+    flowDepth = state.flowDepth;
+    return { tokens, state: packYamlState(blockIndent, flowDepth) };
+  }
+
+  let hadListDash = false;
+  while (
+    i < len &&
+    line[i] === "-" &&
+    (i + 1 === len || isWs(line[i + 1]))
+  ) {
+    hadListDash = true;
+    pushToken(tokens, "punct", "-");
+    i++;
+    const next = skipWs(line, i);
+    if (next > i) {
+      pushToken(tokens, "plain", line.slice(i, next));
+      i = next;
+    }
+  }
+
+  if (i >= len) {
+    return { tokens, state: packYamlState(blockIndent, flowDepth) };
+  }
+
+  if (line[i] === "#") {
+    pushToken(tokens, "comment", line.slice(i));
+    return { tokens, state: packYamlState(blockIndent, flowDepth) };
+  }
+
+  const colonIdx = findYamlMappingColon(line, i);
+  if (colonIdx >= 0) {
+    let keyEnd = colonIdx;
+    while (keyEnd > i && isWs(line[keyEnd - 1])) keyEnd--;
+    pushToken(tokens, "key", line.slice(i, keyEnd));
+    if (colonIdx > keyEnd) {
+      pushToken(tokens, "plain", line.slice(keyEnd, colonIdx));
+    }
+    pushToken(tokens, "punct", ":");
+    const state = tokenizeYamlValue(line, colonIdx + 1, tokens, false, flowDepth);
+    flowDepth = state.flowDepth;
+    if (state.startsBlockScalar) blockIndent = firstNonWs;
+  } else {
+    const state = tokenizeYamlValue(line, i, tokens, hadListDash, flowDepth);
+    flowDepth = state.flowDepth;
+    if (state.startsBlockScalar) blockIndent = firstNonWs;
+  }
+
+  return { tokens, state: packYamlState(blockIndent, flowDepth) };
 }
 
 function classifyConfAtom(raw) {
@@ -675,102 +667,139 @@ function tokenizeConfSegments(line, start, tokens, isFirstRuleKeyword) {
   }
 }
 
-function tokenizeConf(lines) {
-  const result = [];
+function tokenizeConfLine(line) {
+  const len = line.length;
+  const tokens = [];
 
-  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-    const line = lines[lineIdx];
-    const len = line.length;
-    const tokens = [];
-
-    const firstNonWs = skipWs(line, 0);
-    if (firstNonWs === len) {
-      pushToken(tokens, "plain", line);
-      result.push(tokens);
-      continue;
-    }
-
-    let i = firstNonWs;
-    if (i > 0) pushToken(tokens, "plain", line.slice(0, i));
-
-    const ch = line[i];
-    if (ch === "#" || ch === ";" || (ch === "/" && line[i + 1] === "/")) {
-      pushToken(tokens, "comment", line.slice(i));
-      result.push(tokens);
-      continue;
-    }
-
-    // [Section] header
-    if (ch === "[") {
-      const closeIdx = line.indexOf("]", i + 1);
-      if (closeIdx > i) {
-        const afterClose = skipWs(line, closeIdx + 1);
-        if (
-          afterClose === len ||
-          line[afterClose] === "#" ||
-          line[afterClose] === ";"
-        ) {
-          pushToken(tokens, "section", line.slice(i, closeIdx + 1));
-          if (afterClose > closeIdx + 1) {
-            pushToken(tokens, "plain", line.slice(closeIdx + 1, afterClose));
-          }
-          if (afterClose < len) {
-            pushToken(tokens, "comment", line.slice(afterClose));
-          }
-          result.push(tokens);
-          continue;
-        }
-      }
-    }
-
-    // Rule line: RULE-TYPE,...
-    const firstComma = line.indexOf(",", i);
-    if (firstComma > i) {
-      const head = line.slice(i, firstComma).trim();
-      if (RULE_KEYWORDS.has(head.toUpperCase())) {
-        tokenizeConfSegments(line, i, tokens, true);
-        result.push(tokens);
-        continue;
-      }
-    }
-
-    // Key = Value line (no comma or URL scheme before '=')
-    const eqIdx = line.indexOf("=", i);
-    if (eqIdx > i && (firstComma < 0 || eqIdx < firstComma)) {
-      const keyRaw = line.slice(i, eqIdx);
-      const keyTrimmed = keyRaw.trimEnd();
-      if (
-        keyTrimmed.length > 0 &&
-        !keyTrimmed.includes("://") &&
-        !keyTrimmed.includes("#") &&
-        !keyTrimmed.includes(";")
-      ) {
-        pushToken(tokens, "key", keyTrimmed);
-        if (keyRaw.length > keyTrimmed.length) {
-          pushToken(tokens, "plain", keyRaw.slice(keyTrimmed.length));
-        }
-        pushToken(tokens, "punct", "=");
-        tokenizeConfSegments(line, eqIdx + 1, tokens, false);
-        result.push(tokens);
-        continue;
-      }
-    }
-
-    // Standalone flag / URL / rewrite / task line
-    tokenizeConfSegments(line, i, tokens, false);
-    result.push(tokens);
+  const firstNonWs = skipWs(line, 0);
+  if (firstNonWs === len) {
+    pushToken(tokens, "plain", line);
+    return { tokens, state: 0 };
   }
 
-  return result;
+  let i = firstNonWs;
+  if (i > 0) pushToken(tokens, "plain", line.slice(0, i));
+
+  const ch = line[i];
+  if (ch === "#" || ch === ";" || (ch === "/" && line[i + 1] === "/")) {
+    pushToken(tokens, "comment", line.slice(i));
+    return { tokens, state: 0 };
+  }
+
+  // [Section] header
+  if (ch === "[") {
+    const closeIdx = line.indexOf("]", i + 1);
+    if (closeIdx > i) {
+      const afterClose = skipWs(line, closeIdx + 1);
+      if (
+        afterClose === len ||
+        line[afterClose] === "#" ||
+        line[afterClose] === ";"
+      ) {
+        pushToken(tokens, "section", line.slice(i, closeIdx + 1));
+        if (afterClose > closeIdx + 1) {
+          pushToken(tokens, "plain", line.slice(closeIdx + 1, afterClose));
+        }
+        if (afterClose < len) {
+          pushToken(tokens, "comment", line.slice(afterClose));
+        }
+        return { tokens, state: 0 };
+      }
+    }
+  }
+
+  // Rule line: RULE-TYPE,...
+  const firstComma = line.indexOf(",", i);
+  if (firstComma > i) {
+    const head = line.slice(i, firstComma).trim();
+    if (RULE_KEYWORDS.has(head.toUpperCase())) {
+      tokenizeConfSegments(line, i, tokens, true);
+      return { tokens, state: 0 };
+    }
+  }
+
+  // Key = Value line (no comma or URL scheme before '=')
+  const eqIdx = line.indexOf("=", i);
+  if (eqIdx > i && (firstComma < 0 || eqIdx < firstComma)) {
+    const keyRaw = line.slice(i, eqIdx);
+    const keyTrimmed = keyRaw.trimEnd();
+    if (
+      keyTrimmed.length > 0 &&
+      !keyTrimmed.includes("://") &&
+      !keyTrimmed.includes("#") &&
+      !keyTrimmed.includes(";")
+    ) {
+      pushToken(tokens, "key", keyTrimmed);
+      if (keyRaw.length > keyTrimmed.length) {
+        pushToken(tokens, "plain", keyRaw.slice(keyTrimmed.length));
+      }
+      pushToken(tokens, "punct", "=");
+      tokenizeConfSegments(line, eqIdx + 1, tokens, false);
+      return { tokens, state: 0 };
+    }
+  }
+
+  // Standalone flag / URL / rewrite / task line
+  tokenizeConfSegments(line, i, tokens, false);
+  return { tokens, state: 0 };
+}
+
+export function normalizeHighlightFormat(format = "yaml") {
+  const fmt = String(format || "yaml").toLowerCase();
+  if (fmt === "text" || fmt === "plain" || fmt === "txt") return "text";
+  if (fmt === "json" || fmt === "jsonc") return "json";
+  if (fmt === "conf" || fmt === "ini") return "conf";
+  return "yaml";
+}
+
+export function initialHighlightState(format = "yaml") {
+  const fmt = normalizeHighlightFormat(format);
+  if (fmt === "json") return false;
+  if (fmt === "yaml") return "-1:0";
+  return 0;
+}
+
+export function tokenizeLine(
+  line,
+  format = "yaml",
+  state = initialHighlightState(format),
+) {
+  const s = String(line ?? "");
+  const fmt = normalizeHighlightFormat(format);
+  if (fmt === "text") {
+    return { tokens: s ? [{ type: "plain", text: s }] : [], state: 0 };
+  }
+  if (fmt === "json") return tokenizeJsonLine(s, state);
+  if (fmt === "conf") return tokenizeConfLine(s);
+  return tokenizeYamlLine(s, state);
 }
 
 export function tokenizeCode(text, format = "yaml") {
   const lines = String(text ?? "").split("\n");
-  const fmt = String(format || "yaml").toLowerCase();
-  if (fmt === "text" || fmt === "plain" || fmt === "txt") {
+  const fmt = normalizeHighlightFormat(format);
+  if (fmt === "text") {
     return lines.map((line) => (line ? [{ type: "plain", text: line }] : []));
   }
-  if (fmt === "json" || fmt === "jsonc") return tokenizeJson(lines);
-  if (fmt === "conf" || fmt === "ini") return tokenizeConf(lines);
-  return tokenizeYaml(lines);
+  const result = new Array(lines.length);
+  let state = initialHighlightState(fmt);
+  if (fmt === "json") {
+    for (let i = 0; i < lines.length; i++) {
+      const res = tokenizeJsonLine(lines[i], state);
+      result[i] = res.tokens;
+      state = res.state;
+    }
+    return result;
+  }
+  if (fmt === "conf") {
+    for (let i = 0; i < lines.length; i++) {
+      result[i] = tokenizeConfLine(lines[i]).tokens;
+    }
+    return result;
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const res = tokenizeYamlLine(lines[i], state);
+    result[i] = res.tokens;
+    state = res.state;
+  }
+  return result;
 }

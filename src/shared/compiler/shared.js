@@ -76,16 +76,15 @@ export function triBool(val) {
 }
 
 export function normalizeSingboxInboundNetwork(val) {
-  if (Array.isArray(val)) {
-    const parts = val.map((v) => String(v || "").trim().toLowerCase()).filter(Boolean);
-    if (parts.includes("tcp") && parts.includes("udp")) return "";
-    return parts[0] || "";
-  }
-  const s = String(val || "").trim();
-  if (!s) return "";
-  const parts = s.toLowerCase().split(/[\s,]+/).filter(Boolean);
-  if (parts.includes("tcp") && parts.includes("udp")) return "";
-  return s;
+  const parts = [
+    ...new Set(
+      (Array.isArray(val) ? val : String(val || "").split(/[\s,]+/))
+        .map((v) => String(v || "").trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (!parts.length || (parts.includes("tcp") && parts.includes("udp"))) return "";
+  return parts.length === 1 ? parts[0] : parts.join(",");
 }
 
 const GO_DURATION_RE = /^(?:(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h))+$/i;
@@ -125,7 +124,7 @@ export function formatDuration(v, fallback = "300s") {
     const n = Number(s);
     return Number.isFinite(n) && n > 0 ? `${Math.round(n)}s` : fallback;
   }
-  if (GO_DURATION_RE.test(s)) return s;
+  if (GO_DURATION_RE.test(s)) return s.toLowerCase();
   return fallback;
 }
 
@@ -506,9 +505,11 @@ export const SINGBOX_MANAGED_DNS_SERVER_KEYS = [
   "predefined",
   "interface",
 ];
+export const SINGBOX_STRUCTURED_ROUTE_MATCH_KEYS = SINGBOX_ROUTE_RULE_MATCH_KEYS.filter(
+  (key) => key !== "ip_is_private",
+);
 export const SINGBOX_MANAGED_DNS_RULE_MATCH_KEYS = [...SINGBOX_DNS_RULE_MATCH_KEYS, "port_range"];
 export const SINGBOX_MANAGED_DNS_RULE_ACTION_KEYS = [
-  "strategy",
   "action",
   "server",
   "method",
@@ -520,6 +521,20 @@ export const SINGBOX_MANAGED_DNS_RULE_ACTION_KEYS = [
   "rewrite_ttl",
   "client_subnet",
 ];
+const SINGBOX_DNS_OPTION_ACTION_KEYS = [
+  "disable_cache",
+  "disable_optimistic_cache",
+  "rewrite_ttl",
+  "client_subnet",
+];
+export const SINGBOX_DNS_ACTION_MANAGED_KEYS = {
+  route: new Set(["action", "server", ...SINGBOX_DNS_OPTION_ACTION_KEYS]),
+  evaluate: new Set(["action", "server", ...SINGBOX_DNS_OPTION_ACTION_KEYS]),
+  "route-options": new Set(["action", ...SINGBOX_DNS_OPTION_ACTION_KEYS]),
+  reject: new Set(["action", "method", "no_drop"]),
+  predefined: new Set(["action", "rcode", "answer"]),
+  respond: new Set(["action"]),
+};
 export const SINGBOX_MANAGED_ROUTE_RULE_MATCH_KEYS = [...SINGBOX_ROUTE_RULE_MATCH_KEYS, "port_range"];
 export const SINGBOX_MANAGED_ROUTE_RULE_ACTION_KEYS = [
   "action",
@@ -536,6 +551,22 @@ export const SINGBOX_MANAGED_ROUTE_RULE_ACTION_KEYS = [
   "fallback_delay",
   "udp_timeout",
 ];
+export const SINGBOX_ROUTE_ACTION_MANAGED_KEYS = {
+  route: new Set(["action", "outbound"]),
+  bypass: new Set(["action", "outbound"]),
+  reject: new Set(["action", "method", "no_drop"]),
+  "hijack-dns": new Set(["action"]),
+  sniff: new Set(["action", "sniffer", "timeout"]),
+  resolve: new Set(["action", "server", "strategy"]),
+  "route-options": new Set([
+    "action",
+    "override_address",
+    "override_port",
+    "network_strategy",
+    "fallback_delay",
+    "udp_timeout",
+  ]),
+};
 export const SINGBOX_MANAGED_OUTBOUND_KEYS = [
   "outbounds",
   "default",

@@ -106,23 +106,44 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
     throw serviceError(403, '人机验证失败，请重试');
   }
 
+  async function chargeBatch(tx, entries, now) {
+    if (!entries.length) return;
+    const resolved = entries.map((entry) => {
+      const end = Math.floor(now / entry.interval) * entry.interval + entry.interval;
+      return { ...entry, end, id: entry.key + ':' + end, cost: entry.cost ?? 1 };
+    });
+    const ids = [...new Set(resolved.map((entry) => entry.id))];
+    const placeholders = ids.map(() => '?').join(', ');
+    const rows = await tx.all(`SELECT id, count FROM subgraft_quota WHERE id IN (${placeholders})`, ...ids);
+    const counts = new Map(rows.map((row) => [row.id, Number(row.count || 0)]));
+    if (resolved.some((entry) => entry.cleanupOnMissing && !counts.has(entry.id))) {
+      await cleanup(tx, now);
+    }
+    for (const entry of resolved) {
+      const next = (counts.get(entry.id) || 0) + entry.cost;
+      if (next > entry.limit) throw serviceError(429, entry.message || '请求过于频繁，请稍后重试');
+      counts.set(entry.id, next);
+    }
+    for (const entry of resolved) {
+      await tx.all(
+        'INSERT INTO subgraft_quota (id, expires, count) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET count = subgraft_quota.count + EXCLUDED.count',
+        entry.id,
+        entry.end,
+        entry.cost,
+      );
+    }
+  }
+
   async function chargeApi(open, ip, create = false) {
     const { db } = await open();
     const now = Date.now();
-    await chargeGlobal(db, now);
-    await db.transaction(async (tx) => {
-      await rate(tx, 'ip:' + digest(ip), minute, options.apiPerIp, now);
-      if (create) await rate(tx, 'new:' + digest(ip), hour, options.createPerIp, now);
-    });
-  }
-
-  async function chargeGlobal(db, now) {
-    await db.transaction(async (tx) => {
-      const minuteEnd = Math.floor(now / minute) * minute + minute;
-      const [current] = await tx.all('SELECT id FROM subgraft_quota WHERE id = ?', 'all:' + minuteEnd);
-      if (!current) await cleanup(tx, now);
-      await rate(tx, 'all', minute, options.globalPerMinute, now);
-    });
+    const ipHash = digest(ip);
+    const entries = [
+      { key: 'all', interval: minute, limit: options.globalPerMinute, cleanupOnMissing: true },
+      { key: 'ip:' + ipHash, interval: minute, limit: options.apiPerIp },
+    ];
+    if (create) entries.push({ key: 'new:' + ipHash, interval: hour, limit: options.createPerIp });
+    await db.transaction((tx) => chargeBatch(tx, entries, now));
   }
 
   async function initialize(db) {
@@ -132,13 +153,32 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
     });
   }
 
-  async function authorizeManagement(db, ip, now, lookup) {
-    await db.transaction((tx) => rate(tx, 'manage-ip:' + digest(ip), minute, options.managementPerIp, now));
-    return db.transaction(async (tx) => {
-      const row = await lookup(tx);
-      await rate(tx, 'manage-pub:' + row.id, minute, options.managementPerPublication, now);
-      return row;
+  async function authorizeManagement(db, ip, now, lookup, { includeApi = false } = {}) {
+    const ipHash = digest(ip);
+    const preEntries = [];
+    if (includeApi && requestLimits) {
+      preEntries.push(
+        { key: 'all', interval: minute, limit: options.globalPerMinute, cleanupOnMissing: true },
+        { key: 'ip:' + ipHash, interval: minute, limit: options.apiPerIp },
+      );
+    }
+    preEntries.push({ key: 'manage-ip:' + ipHash, interval: minute, limit: options.managementPerIp });
+    const outcome = await db.transaction(async (tx) => {
+      await chargeBatch(tx, preEntries, now);
+      let row;
+      try {
+        row = await lookup(tx);
+      } catch (error) {
+        if (error?.status) return { error };
+        throw error;
+      }
+      if (!await budget(tx, 'manage-pub:' + row.id, minute, options.managementPerPublication, 1, now)) {
+        return { error: serviceError(429, '请求过于频繁，请稍后重试') };
+      }
+      return { row };
     });
+    if (outcome.error) throw outcome.error;
+    return outcome.row;
   }
 
   async function chargeRotation(tx, id, now) {
@@ -169,6 +209,7 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
     ...(rateLimit !== '0' && {
       ...(driver !== 'd1' && { initialize }),
       authorizeManagement,
+      chargesApiInAuthorize: true,
       chargeRotation,
       cleanup,
     }),

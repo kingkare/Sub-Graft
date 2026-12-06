@@ -35,8 +35,12 @@ export function createNavigationController({ state, locale, getHandlers }) {
     ) {
       state.page = "general";
     }
-    if (view === "config" && state.page === "preview" && !state.previewEdited) {
-      void getHandlers().generatePreview(undefined, false);
+    if (state.appView === "config" && state.page === "preview") {
+      if (!state.previewEdited) {
+        void getHandlers().generatePreview(undefined, false);
+      }
+    } else {
+      getHandlers().resetCompileTimer();
     }
     saveNavState(state);
     return true;
@@ -47,7 +51,6 @@ export function createNavigationController({ state, locale, getHandlers }) {
     const handlers = getHandlers();
     state.project.client = id;
     state.sectionEditMode = false;
-    state.committedPreview = undefined;
     if (!availableNavItems(state.project, currentLocale()).some(([navId]) => navId === state.page)) {
       state.page = "general";
     }
@@ -71,7 +74,7 @@ export function createNavigationController({ state, locale, getHandlers }) {
 
   function jumpToValidationSection(target) {
     if (!target) return;
-    if (target === "convert") {
+    if (target === "subscriptions" || target === "convert") {
       navigate("convert");
     } else {
       navigate("config", target);

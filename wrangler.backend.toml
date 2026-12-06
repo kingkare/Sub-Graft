@@ -14,7 +14,7 @@ SUBGRAFT_ALLOWED_ORIGINS = "*"
 enabled = false
 
 [triggers]
-crons = ["0 3 * * *"]
+crons = ["0 * * * *"]
 
 [[d1_databases]]
 binding = "DB"

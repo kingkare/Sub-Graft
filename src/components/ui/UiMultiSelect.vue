@@ -225,7 +225,7 @@ function handleTriggerKeydown(event) {
         ref="scrollRef"
         role="listbox"
         aria-multiselectable="true"
-        class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5"
+        class="min-h-0 flex-auto max-h-[calc(var(--subgraft-popover-max-h,360px)-2px)] overflow-y-auto overscroll-contain p-1.5"
       >
         <button
         v-for="([val, label], idx) in normalized"

@@ -149,13 +149,25 @@ function appendDisabledIniExtensions(text, rawConfig, client, locale = getLocale
     return q ? "general" : "General";
   };
   for (const [sec, values] of disabledEntries) {
-    const parsed = parseIni(values, locale);
-    const names = Object.keys(parsed).filter(Boolean);
+    let parsed = null;
+    try {
+      parsed = parseIni(values, locale);
+    } catch {
+      parsed = null;
+    }
+    const names = parsed ? Object.keys(parsed).filter(Boolean) : [];
     if (names.length) {
       for (const name of names) {
         const key = existingKeyFor(name);
         sections[key] ??= [];
         for (const item of parsed[name]) {
+          sections[key].push("# " + item);
+        }
+      }
+      if (parsed[""]?.length) {
+        const key = existingKeyFor(fallbackSectionFor(sec));
+        sections[key] ??= [];
+        for (const item of parsed[""]) {
           sections[key].push("# " + item);
         }
       }
@@ -214,10 +226,9 @@ export function compile(
   const rawConfig = rawInput;
   const c = activeClientConfig(rawConfig);
   remoteSubscriptions = usesRemoteSubscriptions(client, rawConfig) && mode === "full" ? remoteSubscriptions : [];
-  const activeRemote =
-    client === "clash"
-      ? remoteSubscriptions.filter(({ id }) => rawConfig?.remoteProviders?.[id]?.enabled !== false)
-      : remoteSubscriptions;
+  const activeRemote = remoteSubscriptions.filter(
+    ({ id }) => rawConfig?.remoteProviders?.[id]?.enabled !== false,
+  );
   const clientManagedSubs = excludesSubscriptionNodes(client, rawConfig);
   if (mode === "template") {
     c.nodes = [];
@@ -230,27 +241,41 @@ export function compile(
   enableNodeMatchCache(c.nodes);
   const omittedGroups = new Set();
   if (mode === "full" && client !== "xray") {
-    for (const group of c.groups) {
-      const hasClientSubs =
-        clientManagedSubs &&
-        groupIncludedSubscriptions(group).some((id) => id !== SUBSCRIPTION_MANUAL_ID);
-      if (
-        !group.omitWhenEmpty ||
-        hasClientSubs ||
-        groupSources(group, activeRemote).length ||
-        lines(group.use).length
-      )
-        continue;
-      try {
-        if (!members(group, c, locale).length) omittedGroups.add(group.name);
-      } catch {
-        // Group validation reports invalid filters.
-      }
-    }
-    if (omittedGroups.size) {
-      c.groups = c.groups.filter((group) => !omittedGroups.has(group.name));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const newlyOmitted = new Set();
       for (const group of c.groups) {
-        if (group.members) group.members = group.members.filter((member) => !omittedGroups.has(member));
+        const hasClientSubs =
+          clientManagedSubs &&
+          groupIncludedSubscriptions(group).some((id) => id !== SUBSCRIPTION_MANUAL_ID);
+        if (
+          !group.omitWhenEmpty ||
+          hasClientSubs ||
+          groupSources(group, activeRemote).length ||
+          lines(group.use).length
+        )
+          continue;
+        try {
+          if (!members(group, c, locale).length) {
+            newlyOmitted.add(group.name);
+            omittedGroups.add(group.name);
+          }
+        } catch {
+          // Group validation reports invalid filters.
+        }
+      }
+      if (newlyOmitted.size) {
+        changed = true;
+        c.groups = c.groups.filter((group) => !newlyOmitted.has(group.name));
+        for (const group of c.groups) {
+          if (group.members) {
+            group.members = group.members.filter((member) => !newlyOmitted.has(member));
+          }
+          if (group.defaultMember && newlyOmitted.has(group.defaultMember)) {
+            group.defaultMember = "";
+          }
+        }
       }
     }
   }

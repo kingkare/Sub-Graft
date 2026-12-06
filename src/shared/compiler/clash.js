@@ -2,6 +2,7 @@ import YAML from "yaml";
 import { getLocale, tx } from "../i18n.js";
 import {
   lines,
+  splitLines,
   fileTag,
   inferBehavior,
   isEntryEnabled,
@@ -304,9 +305,10 @@ function buildClashRuleItems(r, locale = getLocale()) {
           const leafTargetMode = matchedKeys.length > 1 ? "AND" : parentMode;
           for (const key of matchedKeys) {
             const rawVal = x[key];
+            const splitVal = key === "domain_regex" ? splitLines : lines;
             const vals = Array.isArray(rawVal)
-              ? rawVal.flatMap((v) => lines(v))
-              : lines(rawVal);
+              ? rawVal.flatMap((v) => splitVal(v))
+              : splitVal(rawVal);
             if (!vals.length) {
               throw sectionError(
                 "rules",
@@ -368,7 +370,8 @@ function buildClashRuleItems(r, locale = getLocale()) {
   const emitNoResolve =
     (r.type === "ip_cidr" && r.noResolve !== false) ||
     (r.type === "geoip" && r.noResolve === true);
-  for (const value of lines(r.values)) {
+  const ruleVals = r.type === "domain_regex" ? splitLines(r.values) : lines(r.values);
+  for (const value of ruleVals) {
     const kind =
       r.type === "ip_cidr" && value.includes(":")
         ? "IP-CIDR6"
@@ -396,13 +399,37 @@ function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getL
     p = c.panel,
     g = c.general || {};
   const dnsProviderTags = new Set(
-    [...lines(d.mode === "fake-ip" ? d.fakeFilter : ""), ...d.policies.flatMap((r) => lines(r.domains))]
+    [
+      ...splitLines(d.mode === "fake-ip" ? d.fakeFilter : ""),
+      ...d.policies.flatMap((r) => splitLines(r.domains)),
+    ]
       .filter((name) => name.startsWith("rule-set:"))
-      .flatMap((name) => name.slice("rule-set:".length).split(",").map((tag) => tag.trim())),
+      .flatMap((name) =>
+        name
+          .slice("rule-set:".length)
+          .split(",")
+          .map((tag) => tag.replace(/^rule-set:/, "").trim())
+          .filter(Boolean),
+      ),
   );
+  const customRuleProviderTags = new Set();
+  for (const r of c.rules || []) {
+    if (r.type !== "custom" || typeof r.values !== "string") continue;
+    for (const rawLine of r.values.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      for (const m of trimmed.matchAll(/\bRULE-SET\s*,\s*([^,)\s"']+)/gi)) {
+        const tag = m[1].trim();
+        if (tag) customRuleProviderTags.add(tag);
+      }
+    }
+  }
   const ruleSources = new Map(
     (c.nativeBase?.ruleProviders || [])
-      .filter((source) => dnsProviderTags.has(source.tag))
+      .filter(
+        (source) =>
+          dnsProviderTags.has(source.tag) || customRuleProviderTags.has(source.tag),
+      )
       .map((source) => [source.tag, source]),
   );
   for (const source of sources(c)) ruleSources.set(source.tag, source);
@@ -575,7 +602,7 @@ function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getL
       out.dns["fake-ip-filter-mode"] = d.fakeFilterMode;
     if (optInt(d.fakeIpTtl) !== undefined)
       out.dns["fake-ip-ttl"] = optInt(d.fakeIpTtl);
-    out.dns["fake-ip-filter"] = lines(d.fakeFilter);
+    out.dns["fake-ip-filter"] = splitLines(d.fakeFilter);
   }
   if (lines(d.fallback).length) {
     out.dns.fallback = lines(d.fallback);
@@ -596,7 +623,7 @@ function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getL
   if (d.policies.length)
     out.dns["nameserver-policy"] = Object.fromEntries(
       d.policies.flatMap((r) =>
-        lines(r.domains).map((domain) => [domain, lines(r.servers)]),
+        splitLines(r.domains).map((domain) => [domain, lines(r.servers)]),
       ),
     );
   if (i.tun)
@@ -795,7 +822,7 @@ function collectClashDisabledComments(
   const orphanPolicies = [];
   for (const [idx, pol] of (raw.dns?.policies || []).entries()) {
     if (isEntryEnabled(raw, "dns.policies", pol, idx)) continue;
-    const doms = lines(pol.domains);
+    const doms = splitLines(pol.domains);
     if (!doms.length) continue;
     const entry = Object.fromEntries(doms.map((d) => [d, lines(pol.servers)]));
     const block = YAML.stringify(entry, { lineWidth: 0 }).trimEnd();

@@ -72,7 +72,8 @@ onMounted(ensureActiveVisible);
 <template>
   <!-- Desktop: left vertical sidebar. Mobile: compact top section strip below floating pills. -->
   <aside
-    class="relative flex w-full shrink-0 flex-col border-b border-line/80 bg-sidebar md:z-10 md:w-50 md:overflow-hidden md:border-r md:border-b-0 md:shadow-sidebar max-[1050px]:md:w-46"
+    data-mobile-chrome="top"
+    class="subgraft-mobile-sidebar relative flex w-full shrink-0 flex-col border-b border-line/80 bg-sidebar md:z-10 md:w-50 md:overflow-hidden md:border-r md:border-b-0 md:shadow-sidebar max-[1050px]:md:w-46"
   >
     <div
       ref="sidebarScrollRef"

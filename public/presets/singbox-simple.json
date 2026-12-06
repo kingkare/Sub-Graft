@@ -3,6 +3,24 @@
   "templateName": "默认分流",
   "rules": [
     {
+      "name": "",
+      "enabled": true,
+      "type": "all",
+      "values": "",
+      "sources": [],
+      "policy": "",
+      "action": "sniff"
+    },
+    {
+      "name": "dns",
+      "enabled": true,
+      "type": "protocol",
+      "values": "dns",
+      "sources": [],
+      "policy": "",
+      "action": "hijack-dns"
+    },
+    {
       "name": "GeoSite-Private / GeoIP-Private",
       "enabled": true,
       "type": "ruleset",
@@ -112,6 +130,15 @@
       ],
       "policy": "🟣 Default",
       "action": ""
+    },
+    {
+      "name": "",
+      "enabled": true,
+      "type": "all",
+      "values": "",
+      "sources": [],
+      "policy": "",
+      "action": "resolve"
     },
     {
       "name": "GeoIP-Private",
@@ -548,26 +575,5 @@
       ],
       "default_http_client": "🟣 Default"
     }
-  },
-  "nativeRouteAnchors": [
-    {
-      "after": 0,
-      "rule": {
-        "action": "sniff"
-      }
-    },
-    {
-      "after": 0,
-      "rule": {
-        "protocol": "dns",
-        "action": "hijack-dns"
-      }
-    },
-    {
-      "after": 8,
-      "rule": {
-        "action": "resolve"
-      }
-    }
-  ]
+  }
 }

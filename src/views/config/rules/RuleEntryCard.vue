@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import {
@@ -22,6 +22,7 @@ import UiMultiSelect from "@/components/ui/UiMultiSelect.vue";
 import UiToggleRow from "@/components/ui/UiToggleRow.vue";
 import FormattedLabel from "@/components/ui/FormattedLabel.vue";
 import RuleSourcesEditor from "@/components/subgraft/RuleSourcesEditor.vue";
+import CodeEditor from "@/components/subgraft/CodeEditor.vue";
 
 const props = defineProps({
   entry: { type: Object, required: true },
@@ -78,6 +79,38 @@ function setRuleAction(rule, nextAction) {
 function setRuleClashMode(rule, value) {
   (rule.nativeRule ??= {}).clash_mode = value;
   store.saveTyping(`rule-mode:${rule.id}`, { markCustom: true });
+}
+
+const nativeJsonDraft = ref("");
+const serializeNativeRule = (nr) => JSON.stringify(nr && typeof nr === "object" ? nr : {}, null, 2);
+watch(
+  () => [props.entry.item.id, props.entry.item.type, props.entry.item.nativeRule],
+  ([, type, nr]) => {
+    if (type !== "native" || typeof nr?.raw === "string") return;
+    const nextText = serializeNativeRule(nr);
+    try {
+      if (nativeJsonDraft.value && JSON.stringify(JSON.parse(nativeJsonDraft.value)) === JSON.stringify(nr || {})) {
+        return;
+      }
+    } catch {
+      // Overwrite draft when underlying nativeRule changes externally.
+    }
+    nativeJsonDraft.value = nextText;
+  },
+  { immediate: true, deep: true },
+);
+
+function updateNativeRuleJson(rule, text) {
+  nativeJsonDraft.value = text;
+  try {
+    const parsed = JSON.parse(String(text || ""));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      rule.nativeRule = parsed;
+      store.saveTyping(`rule-native:${rule.id}`, { markCustom: true });
+    }
+  } catch {
+    // Keep user draft while editing JSON.
+  }
 }
 </script>
 
@@ -308,8 +341,32 @@ function setRuleClashMode(rule, value) {
       }}
     </p>
 
+    <template v-else-if="entry.item.type === 'native'">
+      <UiField
+        v-if="typeof entry.item.nativeRule?.raw === 'string'"
+        :label="t('原生规则内容', 'Native Rule Content')"
+        :model-value="entry.item.nativeRule.raw"
+        mono
+        wide
+        @update:model-value="entry.item.nativeRule.raw = $event"
+        @typing="store.saveTyping(`rule-native:${entry.item.id}`, { markCustom: true })"
+        @commit="store.endEditGroup()"
+      />
+      <div v-else class="space-y-1.5">
+        <span class="block text-sm font-medium text-ink">{{ t('原生规则条件（JSON）', 'Native Rule Criteria (JSON)') }}</span>
+        <CodeEditor
+          :model-value="nativeJsonDraft"
+          format="json"
+          scope="rule"
+          section="rules"
+          :rows="4"
+          @update:model-value="updateNativeRuleJson(entry.item, $event)"
+        />
+      </div>
+    </template>
+
     <UiField
-      v-else-if="entry.item.type !== 'native'"
+      v-else
       :label="client === 'singbox' && entry.item.type === 'clash_mode' ? t('客户端模式 · clash_mode', 'Client Mode') : t('匹配值（每行一个）', 'Match Values (one per line)')"
       :model-value="entry.item.values"
       :area="client !== 'singbox' || entry.item.type !== 'clash_mode'"

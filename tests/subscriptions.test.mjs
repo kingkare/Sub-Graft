@@ -97,3 +97,43 @@ test('sourceStats and sourceDates format PB quotas and normalize millisecond exp
   assert.match(pbStats.expiry, /天后到期/);
   assert.match(sourceDates({ info: { expire: 4102415999000 } }).expires, /2099\/12\/31/);
 });
+
+test('sourceStats guards non-finite/negative traffic fields and aligns oversized expire with sourceDates', () => {
+  const now = Date.parse('2026-12-06T00:00:00Z');
+  // Non-finite and negative upload/download do not corrupt remaining or percent
+  const weird = sourceStats(
+    { info: { total: 1024, upload: Infinity, download: -50, expire: 1e16 } },
+    now,
+  );
+  assert.equal(weird.traffic, '1.0 KB / 1.0 KB');
+  assert.equal(weird.upload, null);
+  assert.equal(weird.download, null);
+  assert.equal(weird.percent, 100);
+  assert.equal(weird.expiry, '—');
+  assert.equal(weird.expired, false);
+
+  const nanTraffic = sourceStats(
+    { info: { total: 2048, upload: NaN, download: 'invalid' } },
+    now,
+  );
+  assert.equal(nanTraffic.traffic, '2.0 KB / 2.0 KB');
+  assert.equal(nanTraffic.percent, 100);
+
+  // Negative total is rejected instead of emitting negative quotas
+  const negTotal = sourceStats({ info: { total: -1024, upload: 100, download: 200 } }, now);
+  assert.equal(negTotal.traffic, '—');
+  assert.equal(negTotal.percent, null);
+  assert.equal(negTotal.upload, '100 B');
+  assert.equal(negTotal.download, '200 B');
+
+  // Zero total stays well-defined with null percent
+  const zeroTotal = sourceStats({ info: { total: 0, upload: 0, download: 0 } }, now);
+  assert.equal(zeroTotal.traffic, '0 B / 0 B');
+  assert.equal(zeroTotal.percent, null);
+
+  // Oversized expire (> Date max 8.64e15 ms) behaves identically in sourceStats and sourceDates
+  const overMax = { info: { expire: 8.64e15 + 1 } };
+  assert.equal(sourceStats(overMax, now).expiry, '—');
+  assert.equal(sourceStats(overMax, now).expired, false);
+  assert.equal(sourceDates(overMax).expires, '未提供');
+});

@@ -287,7 +287,12 @@ export function createPreviewController({
     const embedsSubs = embedsSubscriptionNodes(client, config);
     const needsNodes = embedsSubs && activeSubs.length > 0 && hasUncachedSubscriptionSources(client);
     if (needsNodes) {
-      const fetched = await ensureSubscriptionNodes({ client, force: false, silent: true });
+      const fetched = await ensureSubscriptionNodes({
+        client,
+        force: false,
+        silent: true,
+        allClients: false,
+      });
       if (state.project.publicationScope !== scope || state.project.backend !== base) {
         throw Error(tr("当前项目或后端已切换", "The active project or backend has changed"));
       }

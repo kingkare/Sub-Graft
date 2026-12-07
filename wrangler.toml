@@ -3,6 +3,9 @@ main = "workers.js"
 compatibility_date = "2026-07-01"
 compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
 
+[placement]
+mode = "smart"
+
 [build]
 command = "pnpm build && node src/scripts/prepare-worker.mjs"
 

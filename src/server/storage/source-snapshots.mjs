@@ -58,24 +58,28 @@ export function createSourceSnapshots(options, charge, checkCapacity) {
     }
 
     // Check metadata and freshness/lease before reading blob chunks and AES-GCM decrypting.
-    const [meta] = await db.all(
-      'SELECT id, version, updated, lease, lease_until, bytes FROM subgraft_source_snapshot WHERE id = ?',
+    const [cachedRow] = await db.all(
+      'SELECT id, version, updated, lease, lease_until, bytes, payload FROM subgraft_source_snapshot WHERE id = ?',
       key,
     );
-    if (meta && Number(meta.lease_until) <= now && isFresh(meta)) {
-      const snapshot = await readSnapshotByKey(db, key, vault);
+    if (cachedRow && Number(cachedRow.lease_until) <= now && isFresh(cachedRow)) {
+      const snapshot = await read(db, cachedRow, vault);
       if (snapshot) return snapshot;
     }
 
-    const slot = await db.transaction(async (tx) => {
-      const [rowMeta] = await tx.all(
-        'SELECT id, version, updated, lease, lease_until, bytes FROM subgraft_source_snapshot WHERE id = ?',
-        key,
-      );
+    const leasePrefetch = [
+      ['SELECT id, version, updated, lease, lease_until, bytes, payload FROM subgraft_source_snapshot WHERE id = ?', [key]],
+    ];
+    const slot = await db.transaction(async (tx, prefetched) => {
+      const [rowMeta] = prefetched
+        ? prefetched[0]
+        : await tx.all(
+            'SELECT id, version, updated, lease, lease_until, bytes, payload FROM subgraft_source_snapshot WHERE id = ?',
+            key,
+          );
       if (Number(rowMeta?.lease_until) > now) return { pending: rowMeta.lease, version: rowMeta.version };
       if (isFresh(rowMeta)) {
-        const row = await lookup(tx);
-        const snapshot = await read(tx, row, vault);
+        const snapshot = await read(tx, rowMeta, vault);
         if (snapshot) return { snapshot };
       }
       await charge?.(tx, now);
@@ -84,7 +88,7 @@ export function createSourceSnapshots(options, charge, checkCapacity) {
         VALUES (?, '', ?, ?, ?, 0, '') ON CONFLICT (id) DO UPDATE SET lease = excluded.lease, lease_until = excluded.lease_until`,
         key, now, lease, now + Math.max(15000, options.upstreamTimeout + 10000));
       return { lease };
-    });
+    }, { prefetch: leasePrefetch });
     if (Object.hasOwn(slot, 'snapshot')) return slot.snapshot;
     if (slot.pending) {
       const job = active.get(slot.pending);
@@ -107,10 +111,18 @@ export function createSourceSnapshots(options, charge, checkCapacity) {
     const job = (async () => {
       const value = await fetchSource(source.url, options);
       const sealed = vault.seal(value, 'source:' + key);
-      await db.transaction(async (tx) => {
-        const row = await lookup(tx);
+      const savePrefetch = [
+        ['SELECT * FROM subgraft_source_snapshot WHERE id = ?', [key]],
+        ['SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_publication', []],
+        ['SELECT COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_source_snapshot', []],
+      ];
+      await db.transaction(async (tx, prefetched) => {
+        const row = prefetched ? prefetched[0]?.[0] : await lookup(tx);
         if (row?.lease !== lease) throw Error('上游订阅刷新已变化，请重试');
-        await checkCapacity(tx, { change: sealed.length - Number(row.bytes) });
+        const prefetchedCapacity = prefetched
+          ? { usage: prefetched[1]?.[0], snapshots: prefetched[2]?.[0] }
+          : undefined;
+        await checkCapacity(tx, { change: sealed.length - Number(row.bytes), prefetched: prefetchedCapacity });
         const oldBlobKey = typeof row.payload === 'string' && row.payload.startsWith(blobPrefix)
           ? row.payload.slice(blobPrefix.length)
           : '';
@@ -132,7 +144,7 @@ export function createSourceSnapshots(options, charge, checkCapacity) {
           'UPDATE subgraft_source_snapshot SET version = ?, updated = ?, bytes = ?, payload = ?, lease = ?, lease_until = 0 WHERE id = ?',
           lease, Date.parse(value.updatedAt), sealed.length, needsBlob ? blobPrefix + blobKey : sealed, '', key,
         );
-      });
+      }, { prefetch: savePrefetch });
       return { ...value, key, version: lease };
     })().catch(async (error) => {
       await db.transaction(async (tx) => {

@@ -9,6 +9,7 @@ import {
   usesRemoteSubscriptions,
 } from "../../shared/model.js";
 import { formatNodeFile, mergeNodes, parseNodes } from "../../shared/compiler.js";
+import { resolveApiBase } from "../../utils/api.js";
 import { download } from "../../utils/backup.js";
 
 function stripNodeMeta(node) {
@@ -271,12 +272,14 @@ export function createSubscriptionController({
   const tr = (zh, en) => (t ? t(zh, en) : tx(zh, en, currentLocale()));
   // Per-subscription in-flight deduplication shared by ensureSubscriptionNodes and refreshSources
   const inFlightSources = new Map();
+  // Remembers backends where 6-client allClients conversion hit Workers Free CPU limits (Error 1102)
+  const singleClientBackends = new Set();
   const requestApi = (path, data, base) =>
     backendApi
       ? backendApi(path, data, undefined, base)
       : api(path, data, { base, locale: currentLocale() });
-  const sourceFlightKey = (base, id, url, force = false) =>
-    JSON.stringify([base || "", id, url, Boolean(force)]);
+  const sourceFlightKey = (base, id, url, force = false, scope = "*") =>
+    JSON.stringify([base || "", id, url, Boolean(force), scope]);
 
   function hasUncachedSubscriptionSources(client = state.project.client) {
     return state.project.subscriptions.some(
@@ -363,15 +366,34 @@ export function createSubscriptionController({
     return false;
   }
 
-  async function fetchSourcesShared({ project, key, base, list, force = false, silent = false }) {
+  async function fetchSourcesShared({
+    project,
+    key,
+    base,
+    list,
+    force = false,
+    silent = false,
+    allClients = true,
+  }) {
     const withUrl = list.filter((source) => Boolean(source?.url));
     if (!withUrl.length) return { fetched: 0, notices: [], skipped: false };
+
+    const backendKey = resolveApiBase(base);
+    const useAllClients = Boolean(allClients) && !singleClientBackends.has(backendKey);
+    const scope = useAllClients ? "*" : key;
 
     const reused = [];
     const toFetch = [];
     for (const source of withUrl) {
-      const existingForce = inFlightSources.get(sourceFlightKey(base, source.id, source.url, true));
-      const existing = existingForce || (!force ? inFlightSources.get(sourceFlightKey(base, source.id, source.url, false)) : undefined);
+      const existingForce =
+        inFlightSources.get(sourceFlightKey(base, source.id, source.url, true, "*")) ||
+        (!useAllClients ? inFlightSources.get(sourceFlightKey(base, source.id, source.url, true, key)) : undefined);
+      const existing =
+        existingForce ||
+        (!force
+          ? inFlightSources.get(sourceFlightKey(base, source.id, source.url, false, "*")) ||
+            (!useAllClients ? inFlightSources.get(sourceFlightKey(base, source.id, source.url, false, key)) : undefined)
+          : undefined);
       if (existing && (!force || existing.force)) {
         reused.push({ source, entry: existing });
       } else {
@@ -383,7 +405,7 @@ export function createSubscriptionController({
     if (toFetch.length) {
       const flightKeys = toFetch.map((source) => ({
         sourceId: source.id,
-        fKey: sourceFlightKey(base, source.id, source.url, force),
+        fKey: sourceFlightKey(base, source.id, source.url, force, scope),
       }));
       batchTask = (async () => {
         try {
@@ -397,11 +419,19 @@ export function createSubscriptionController({
             challenge = await getChallenge(base);
           }
           const sources = toFetch.map(({ id, name, url }) => ({ id, name, url }));
+          const corsOrCpuHint = () => Error(
+            tr(
+              "自定义后端请求被 CORS 拦截或中断：请检查后端环境变量 SUBGRAFT_ALLOWED_ORIGINS 是否包含当前站点域名（或 *）；若使用 Cloudflare Workers 免费版，大型订阅解析也可能触发 10ms CPU 限制。",
+              "Custom backend request failed (CORS or aborted): verify SUBGRAFT_ALLOWED_ORIGINS includes this site origin (or *). On Cloudflare Workers Free plan, very large subscriptions can also hit the 10ms CPU limit.",
+            ),
+          );
           let response;
           try {
             response = await requestApi(
               "/api/source",
-              { client: key, allClients: true, compact: true, sources, force, challenge },
+              useAllClients
+                ? { client: key, allClients: true, compact: true, sources, force, challenge }
+                : { client: key, sources, force, challenge },
               base,
             );
           } catch (error) {
@@ -414,36 +444,45 @@ export function createSubscriptionController({
             ) {
               throw error;
             }
+            if (!useAllClients && sources.length <= 1) {
+              if (base) throw corsOrCpuHint();
+              throw error;
+            }
             // On cross-origin Cloudflare Workers Free plan, 6-client allClients conversion
-            // for large subscriptions can exceed the 10ms CPU limit (Error 1102), causing
-            // Cloudflare to return 503 without CORS headers (surfaced as a fetch TypeError).
-            // Retry active-client-only per source before surfacing a clear CORS/CPU hint.
-            const entries = [];
-            for (const source of sources) {
+            // (or multi-source batches) for large subscriptions can exceed the 10ms CPU limit
+            // (Error 1102), causing Cloudflare to return 503 without CORS headers (surfaced as
+            // a fetch TypeError). Probe the first source in active-client mode, then fetch
+            // remaining sources concurrently before surfacing a clear CORS/CPU hint.
+            const fetchSingle = async (source) => {
               try {
                 const single = await requestApi(
                   "/api/source",
                   { client: key, sources: [source], force: false },
                   base,
                 );
-                if (state.project !== project || project.backend !== base) {
-                  return { fetched: 0, notices: [], skipped: false };
-                }
-                if (Array.isArray(single?.entries)) entries.push(...single.entries);
+                return Array.isArray(single?.entries) ? single.entries : [];
               } catch (fallbackError) {
                 if (fallbackError?.status) throw fallbackError;
                 if (base && fallbackError instanceof TypeError) {
-                  throw Error(
-                    tr(
-                      "自定义后端请求被 CORS 拦截或中断：请检查后端环境变量 SUBGRAFT_ALLOWED_ORIGINS 是否包含当前站点域名（或 *）；若使用 Cloudflare Workers 免费版，大型订阅解析也可能触发 10ms CPU 限制。",
-                      "Custom backend request failed (CORS or aborted): verify SUBGRAFT_ALLOWED_ORIGINS includes this site origin (or *). On Cloudflare Workers Free plan, very large subscriptions can also hit the 10ms CPU limit.",
-                    ),
-                  );
+                  throw corsOrCpuHint();
                 }
                 throw fallbackError;
               }
+            };
+            const firstEntries = await fetchSingle(sources[0]);
+            if (state.project !== project || project.backend !== base) {
+              return { fetched: 0, notices: [], skipped: false };
             }
-            response = { entries };
+            const restEntries = sources.length > 1
+              ? (await Promise.all(sources.slice(1).map(fetchSingle))).flat()
+              : [];
+            if (state.project !== project || project.backend !== base) {
+              return { fetched: 0, notices: [], skipped: false };
+            }
+            if (useAllClients) {
+              singleClientBackends.add(backendKey);
+            }
+            response = { entries: [...firstEntries, ...restEntries] };
           }
           if (state.project !== project || project.backend !== base) {
             return { fetched: 0, notices: [], skipped: false };
@@ -654,7 +693,12 @@ export function createSubscriptionController({
     });
   }
 
-  async function ensureSubscriptionNodes({ client, force = false, silent = false } = {}) {
+  async function ensureSubscriptionNodes({
+    client,
+    force = false,
+    silent = false,
+    allClients = true,
+  } = {}) {
     const project = state.project;
     const key = client && Object.hasOwn(CLIENTS, client) ? client : project.client;
     const base = project.backend;
@@ -670,6 +714,7 @@ export function createSubscriptionController({
         list,
         force,
         silent,
+        allClients,
       });
       if (state.project !== project || project.backend !== base) {
         return { fetched: 0, errors: [] };

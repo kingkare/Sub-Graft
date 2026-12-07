@@ -27,25 +27,45 @@ async function ensureD1Schema(database, schemaStatements = []) {
 
 function openD1(database, schemaStatements = []) {
   const prepare = (sql, params = []) => (params.length ? database.prepare(sql).bind(...params) : database.prepare(sql));
+  const runBatch = async (queries) => {
+    const results = await database.batch(queries.map(([sql, params = []]) => prepare(sql, params)));
+    return results.map((entry) => entry?.results || []);
+  };
   return createOptimisticSqlDb({
     ensureReady: () => ensureD1Schema(database, schemaStatements),
     execute: async (sql, params = []) => (await prepare(sql, params).all()).results,
-    executeBatch: async (queries) => {
-      const results = await database.batch(queries.map(([sql, params = []]) => prepare(sql, params)));
-      return results.map((entry) => entry?.results || []);
-    },
+    executeBatch: runBatch,
+    executeReadBatch: runBatch,
     notReadyMessage: 'D1 发布数据库尚未初始化',
   });
 }
 
 function createD1Objects(database, remote, schemaStatements = []) {
   const ensureReady = () => ensureD1Schema(database, schemaStatements);
+  const chunkSize = 256 * 1024;
   return {
+    canWriteInTransaction(binding, totalBytes = 0) {
+      return binding.type === 'd1' && totalBytes <= 1536 * 1024;
+    },
+    async writeInTransaction(tx, binding, key, payload) {
+      if (binding.type !== 'd1') throw Error('对象存储不支持事务内写入');
+      for (let offset = 0, part = 0; offset < payload.length; offset += chunkSize, part++) {
+        await tx.all(
+          'INSERT INTO subgraft_blob (object_key, part, payload) VALUES (?, ?, ?)',
+          key,
+          part,
+          payload.slice(offset, offset + chunkSize),
+        );
+      }
+    },
+    readQuery(binding, key) {
+      if (binding.type !== 'd1') return null;
+      return ['SELECT payload FROM subgraft_blob WHERE object_key = ? ORDER BY part', [key]];
+    },
     async put(binding, key, payload) {
       if (binding.type !== 'd1') return remote.put(binding, key, payload);
       await ensureReady();
       // Keep the encrypted chunks and the publication index below D1's per-row limit.
-      const chunkSize = 256 * 1024;
       const queries = [];
       for (let offset = 0; offset < payload.length; offset += chunkSize) {
         queries.push(database.prepare('INSERT INTO subgraft_blob (object_key, part, payload) VALUES (?, ?, ?)')

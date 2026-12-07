@@ -106,16 +106,21 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
     throw serviceError(403, '人机验证失败，请重试');
   }
 
-  async function chargeBatch(tx, entries, now) {
-    if (!entries.length) return;
+  function prepareBatch(entries, now) {
     const resolved = entries.map((entry) => {
       const end = Math.floor(now / entry.interval) * entry.interval + entry.interval;
       return { ...entry, end, id: entry.key + ':' + end, cost: entry.cost ?? 1 };
     });
     const ids = [...new Set(resolved.map((entry) => entry.id))];
     const placeholders = ids.map(() => '?').join(', ');
-    const rows = await tx.all(`SELECT id, count FROM subgraft_quota WHERE id IN (${placeholders})`, ...ids);
-    const counts = new Map(rows.map((row) => [row.id, Number(row.count || 0)]));
+    return {
+      resolved,
+      query: ids.length ? [`SELECT id, count FROM subgraft_quota WHERE id IN (${placeholders})`, ids] : null,
+    };
+  }
+
+  async function applyBatch(tx, resolved, rows, now) {
+    const counts = new Map((rows || []).map((row) => [row.id, Number(row.count || 0)]));
     if (resolved.some((entry) => entry.cleanupOnMissing && !counts.has(entry.id))) {
       await cleanup(tx, now);
     }
@@ -134,6 +139,13 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
     }
   }
 
+  async function chargeBatch(tx, entries, now, prefetchedRows = null) {
+    if (!entries.length) return;
+    const { resolved, query } = prepareBatch(entries, now);
+    const rows = prefetchedRows ?? await tx.all(query[0], ...query[1]);
+    await applyBatch(tx, resolved, rows, now);
+  }
+
   async function chargeApi(open, ip, create = false) {
     const { db } = await open();
     const now = Date.now();
@@ -143,7 +155,11 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
       { key: 'ip:' + ipHash, interval: minute, limit: options.apiPerIp },
     ];
     if (create) entries.push({ key: 'new:' + ipHash, interval: hour, limit: options.createPerIp });
-    await db.transaction((tx) => chargeBatch(tx, entries, now));
+    const { resolved, query } = prepareBatch(entries, now);
+    await db.transaction(async (tx, prefetched) => {
+      const rows = prefetched ? prefetched[0] : await tx.all(query[0], ...query[1]);
+      await applyBatch(tx, resolved, rows, now);
+    }, { prefetch: query ? [query] : undefined });
   }
 
   async function initialize(db) {
@@ -153,7 +169,7 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
     });
   }
 
-  async function authorizeManagement(db, ip, now, lookup, { includeApi = false } = {}) {
+  async function authorizeManagement(db, ip, now, lookup, { includeApi = false, lookupPrefetch = null, resolveLookup = null } = {}) {
     const ipHash = digest(ip);
     const preEntries = [];
     if (includeApi && requestLimits) {
@@ -163,11 +179,19 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
       );
     }
     preEntries.push({ key: 'manage-ip:' + ipHash, interval: minute, limit: options.managementPerIp });
-    const outcome = await db.transaction(async (tx) => {
-      await chargeBatch(tx, preEntries, now);
+    const { resolved, query } = prepareBatch(preEntries, now);
+    const prefetch = [
+      ...(query ? [query] : []),
+      ...(Array.isArray(lookupPrefetch) ? lookupPrefetch : []),
+    ];
+    const outcome = await db.transaction(async (tx, prefetched) => {
+      const quotaRows = prefetched && query ? prefetched[0] : null;
+      await applyBatch(tx, resolved, quotaRows ?? (query ? await tx.all(query[0], ...query[1]) : []), now);
       let row;
       try {
-        row = await lookup(tx);
+        row = prefetched && resolveLookup && Array.isArray(lookupPrefetch)
+          ? resolveLookup(prefetched.slice(query ? 1 : 0))
+          : await lookup(tx);
       } catch (error) {
         if (error?.status) return { error };
         throw error;
@@ -176,7 +200,7 @@ export function createProtection({ publicMode, publicUrl, allowedOrigins, driver
         return { error: serviceError(429, '请求过于频繁，请稍后重试') };
       }
       return { row };
-    });
+    }, { prefetch: prefetch.length ? prefetch : undefined });
     if (outcome.error) throw outcome.error;
     return outcome.row;
   }

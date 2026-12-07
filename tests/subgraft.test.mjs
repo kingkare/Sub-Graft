@@ -3533,3 +3533,100 @@ test("refreshSources falls back to active-client single-source /api/source on tr
   await assert.rejects(() => store.refreshSources(), /今日刷新次数已达上限/);
   assert.equal(http429Calls, 1);
 });
+
+test("publishConfig requests single-client /api/source (no allClients) and store remembers Workers single-client fallback per backend", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  store.state.project.backend = "https://d1-worker.example";
+  store.switchClient("singbox");
+  store.state.project.subscriptions = [
+    { id: "sub1", name: "Sub1", url: "https://nodes.example/sub1" },
+    { id: "sub2", name: "Sub2", url: "https://nodes.example/sub2" },
+  ];
+
+  const sourceBodies = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const target = String(url);
+    if (target.endsWith("/api/health")) {
+      return Response.json({ ok: true, version: 2, storage: ["default"], turnstileSiteKey: "" });
+    }
+    if (target.endsWith("/api/source")) {
+      const body = JSON.parse(init.body || "{}");
+      sourceBodies.push(body);
+      return Response.json({
+        entries: body.sources.map((s) => ({
+          id: s.id,
+          updatedAt: "2026-12-07T00:00:00.000Z",
+          info: null,
+          nodes: [{ tag: s.id + "-Node", type: "shadowsocks", server: "198.51.100.1", server_port: 443, method: "aes-128-gcm", password: "pw" }],
+          warnings: [],
+        })),
+      });
+    }
+    if (target.endsWith("/api/publish")) {
+      return Response.json({
+        managementToken: "a".repeat(32),
+        url: "https://d1-worker.example/s/" + "b".repeat(32),
+        version: 1,
+        workspace: true,
+      });
+    }
+    throw Error("Unexpected URL: " + target);
+  });
+
+  // 1. Single-client publishConfig on singbox must NOT send allClients: true
+  await store.publishConfig();
+  assert.equal(sourceBodies.length, 1);
+  assert.equal(sourceBodies[0].allClients, undefined);
+  assert.equal(sourceBodies[0].client, "singbox");
+  assert.equal(sourceBodies[0].force, false);
+  assert.deepEqual(sourceBodies[0].sources.map((s) => s.id), ["sub1", "sub2"]);
+
+  // 2. When refreshSources hits transport TypeError on allClients: true and single-client fallback succeeds,
+  //    subsequent refreshSources calls on the same backend skip allClients: true directly.
+  const store2 = createSubGraftStore();
+  t.after(() => store2.dispose());
+  store2.state.project.backend = "https://free-worker.example";
+  store2.state.project.client = "clash";
+  store2.state.project.subscriptions = [
+    { id: "s1", name: "One", url: "https://nodes.example/one" },
+    { id: "s2", name: "Two", url: "https://nodes.example/two" },
+  ];
+  const calls2 = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const target = String(url);
+    if (target.endsWith("/api/health")) {
+      return Response.json({ ok: true, version: 2, storage: ["default"], turnstileSiteKey: "" });
+    }
+    if (target.endsWith("/api/source")) {
+      const body = JSON.parse(init.body || "{}");
+      calls2.push(body);
+      if (body.allClients === true) throw new TypeError("Failed to fetch");
+      return Response.json({
+        entries: body.sources.map((s) => ({
+          id: s.id,
+          updatedAt: "2026-12-07T00:00:00.000Z",
+          info: null,
+          nodes: [{ name: s.id + "-HK", type: "ss", server: "198.51.100.1", port: 443, cipher: "aes-128-gcm", password: "pw" }],
+          warnings: [],
+        })),
+      });
+    }
+    throw Error("Unexpected URL: " + target);
+  });
+
+  await store2.refreshSources();
+  // First refresh: 1 failed allClients + 2 fallback single-source calls
+  assert.equal(calls2.length, 3);
+  assert.equal(calls2[0].allClients, true);
+  assert.equal(calls2[1].allClients, undefined);
+  assert.equal(calls2[2].allClients, undefined);
+
+  // Second refresh on the same backend remembers single-client mode -> 1 direct request, zero allClients crash!
+  calls2.length = 0;
+  await store2.refreshSources();
+  assert.equal(calls2.length, 1);
+  assert.equal(calls2[0].allClients, undefined);
+  assert.equal(calls2[0].force, true);
+  assert.deepEqual(calls2[0].sources.map((s) => s.id), ["s1", "s2"]);
+});

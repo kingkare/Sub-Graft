@@ -1220,3 +1220,213 @@ test('prepared Worker proxy-utils initializes safely at startup under strict glo
     d1.close?.();
   }
 });
+
+test('Workers D1 publish/update batches reads, writes blobs atomically inside commit batch, reuses snapshots on non-forced /api/source, and enables Smart Placement', async (t) => {
+  const { D1_SCHEMA_STATEMENTS } = await import('../.runtime/worker/d1-schema.mjs');
+  const { createPreset } = await import('../src/server/presets.mjs');
+  const { compile } = await import('../src/shared/compiler.js');
+
+  // Verify Smart Placement is configured in both Worker manifests
+  for (const manifest of ['../wrangler.toml', '../wrangler.backend.toml']) {
+    const toml = await readFile(new URL(manifest, import.meta.url), 'utf8');
+    assert.match(toml, /\[placement\]\s*\r?\nmode\s*=\s*"smart"/, manifest + ' must enable Smart Placement');
+  }
+
+  const rawDb = new DatabaseSync(':memory:');
+  rawDb.exec('PRAGMA foreign_keys = ON;');
+  let rpcCount = 0;
+  let injectCommitConflictOnce = false;
+  const makeStmt = (sql, params = []) => ({
+    sql,
+    params,
+    bind(...next) { return makeStmt(sql, next); },
+    async all() {
+      rpcCount++;
+      const stmt = rawDb.prepare(sql);
+      return { results: /^\s*SELECT\b/i.test(sql) ? stmt.all(...params) : (stmt.run(...params), []) };
+    },
+    async first(col) {
+      rpcCount++;
+      const row = rawDb.prepare(sql).get(...params);
+      return !row ? null : col ? row[col] : row;
+    },
+    async run() {
+      rpcCount++;
+      rawDb.prepare(sql).run(...params);
+      return { success: true };
+    },
+  });
+  const countedD1 = {
+    prepare: (sql) => makeStmt(sql),
+    async batch(stmts) {
+      rpcCount++;
+      if (injectCommitConflictOnce && stmts[0]?.sql?.includes('CASE WHEN flag = ?')) {
+        injectCommitConflictOnce = false;
+        rawDb.prepare('UPDATE subgraft_lock SET flag = flag + 1 WHERE id = 1').run();
+      }
+      rawDb.exec('BEGIN');
+      try {
+        const out = [];
+        for (const item of stmts) {
+          const stmt = rawDb.prepare(item.sql);
+          out.push(/^\s*SELECT\b/i.test(item.sql) ? { results: stmt.all(...item.params) } : (stmt.run(...item.params), { results: [] }));
+        }
+        rawDb.exec('COMMIT');
+        return out;
+      } catch (err) {
+        rawDb.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+
+  let upstreamHits = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const href = String(url);
+    if (href.startsWith('https://1.1.1.1/dns-query')) {
+      const q = new URL(href).searchParams;
+      const type = Number(q.get('type'));
+      return Response.json({ Status: 0, Answer: type === 1 ? [{ type: 1, data: '93.184.216.34' }] : [] });
+    }
+    if (href === 'https://nodes.example/d1-perf') {
+      upstreamHits++;
+      return new Response(
+        `proxies:\n  - { name: "D1Node-${upstreamHits}", type: ss, server: 198.51.100.10, port: 443, cipher: aes-128-gcm, password: pw }\n`,
+        { status: 200, headers: { 'Content-Type': 'text/plain' } },
+      );
+    }
+    throw Error('Unexpected fetch: ' + href);
+  });
+
+  const { initializeUtilities } = await import('../.runtime/worker/proxy-utils.mjs');
+  const runtime = {
+    initializeUtilities,
+    schemaStatements: D1_SCHEMA_STATEMENTS,
+    allowPostgresStorage: false,
+  };
+  const env = {
+    DB: countedD1,
+    SUBGRAFT_PUBLIC: '0',
+    SUBGRAFT_ALLOWED_ORIGINS: '*',
+    SUBGRAFT_STORAGE_KEY: 'worker-d1-perf-secret-key-at-least-32-chars',
+  };
+
+  try {
+    // 1. Cold /api/source (force: true) populates D1 snapshot once; subsequent force: false reuses cached D1 snapshot even with SUBGRAFT_PUBLIC=0 (refreshMs=0)
+    const feed = [{ id: 's1', name: 'Feed1', url: 'https://nodes.example/d1-perf' }];
+    const src1 = await handleWorkerApiRequest(new Request('https://api.workers.dev/api/source', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client: 'singbox', sources: feed, force: true }),
+    }), env, runtime);
+    assert.equal(src1.status, 200);
+    const src1Body = await src1.json();
+    assert.equal(upstreamHits, 1);
+    assert.equal(src1Body.entries[0].nodes[0].tag, 'D1Node-1');
+
+    // Non-forced /api/source (used by publish/preview hydration & Workers fallback) hits cached D1 snapshot in 1 D1 RPC with 0 upstream fetches
+    rpcCount = 0;
+    const src2 = await handleWorkerApiRequest(new Request('https://api.workers.dev/api/source', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client: 'singbox', sources: feed, force: false }),
+    }), env, runtime);
+    assert.equal(src2.status, 200);
+    const src2Body = await src2.json();
+    assert.equal(upstreamHits, 1, 'non-forced /api/source must reuse cached D1 snapshot');
+    assert.equal(src2Body.entries[0].nodes[0].tag, 'D1Node-1');
+    assert.ok(rpcCount <= 2, 'cached /api/source should take <= 2 D1 RPCs, got ' + rpcCount);
+
+    // 2. First publish on warm D1 uses atomic in-tx subgraft_blob writes (<= 3 D1 RPCs, 0 staged cleanup rows)
+    const sbConfig = createPreset('singbox', 'simple');
+    const compiled1 = compile({ ...sbConfig, nodes: src2Body.entries[0].nodes }, 'singbox', { mode: 'full' });
+    const artifact1 = JSON.stringify(compiled1.config, null, 2) + '\n';
+    const mgmt = 'm'.repeat(32);
+    const browser = 'b'.repeat(32);
+
+    rpcCount = 0;
+    const pub1 = await handleWorkerApiRequest(new Request('https://api.workers.dev/api/publish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-SubGraft-Browser': browser },
+      body: JSON.stringify({
+        client: 'singbox',
+        config: sbConfig,
+        sources: [{ ...feed[0], info: null, updatedAt: src2Body.entries[0].updatedAt }],
+        artifact: { text: artifact1, info: null },
+        sourceIds: ['s1'],
+        newManagementToken: mgmt,
+      }),
+    }), env, runtime);
+    assert.equal(pub1.status, 201);
+    const pub1Body = await pub1.json();
+    assert.ok(rpcCount <= 3, 'first D1 publish should take <= 3 D1 RPCs, got ' + rpcCount);
+    assert.equal(rawDb.prepare('SELECT COUNT(*) AS c FROM subgraft_cleanup').get().c, 0);
+
+    // 3. Updating existing publication on warm D1 takes <= 4 D1 RPCs (down from 14-20+!)
+    const updatedConfig = { ...sbConfig, logLevel: 'debug' };
+    const compiled2 = compile({ ...updatedConfig, nodes: src2Body.entries[0].nodes }, 'singbox', { mode: 'full' });
+    const artifact2 = JSON.stringify(compiled2.config, null, 2) + '\n';
+
+    rpcCount = 0;
+    const pub2 = await handleWorkerApiRequest(new Request('https://api.workers.dev/api/publish', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SubGraft-Browser': browser,
+        'X-SubGraft-Management': mgmt,
+      },
+      body: JSON.stringify({
+        client: 'singbox',
+        config: updatedConfig,
+        sources: [{ ...feed[0], info: null, updatedAt: src2Body.entries[0].updatedAt }],
+        artifact: { text: artifact2, info: null },
+        sourceIds: ['s1'],
+      }),
+    }), env, runtime);
+    assert.equal(pub2.status, 200);
+    const pub2Body = await pub2.json();
+    assert.equal(pub2Body.version, 2);
+    assert.ok(rpcCount <= 4, 'D1 update publish should take <= 4 D1 RPCs, got ' + rpcCount);
+
+    // 4. Optimistic lock conflict during commit rolls back atomic D1 blob writes cleanly with zero orphan blobs
+    const blobsBeforeConflict = rawDb.prepare('SELECT COUNT(*) AS c FROM subgraft_blob').get().c;
+    injectCommitConflictOnce = true;
+    const pub3 = await handleWorkerApiRequest(new Request('https://api.workers.dev/api/publish', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SubGraft-Browser': browser,
+        'X-SubGraft-Management': mgmt,
+      },
+      body: JSON.stringify({
+        client: 'singbox',
+        config: { ...updatedConfig, logLevel: 'error' },
+        sources: [{ ...feed[0], info: null, updatedAt: src2Body.entries[0].updatedAt }],
+        artifact: { text: artifact2, info: null },
+        sourceIds: ['s1'],
+      }),
+    }), env, runtime);
+    assert.equal(pub3.status, 200);
+    assert.equal((await pub3.json()).version, 3);
+    // Only 2 new blobs added for version 3 (config + artifact); none leaked from rolled-back attempt 1
+    assert.equal(rawDb.prepare('SELECT COUNT(*) AS c FROM subgraft_blob').get().c, blobsBeforeConflict + 2);
+
+    // 5. Pull still respects refreshMs = 0 in self-hosted mode (fetches fresh D1Node-2)
+    const pulled = await handleWorkerApiRequest(new Request(pub1Body.url, { method: 'GET' }), env, runtime);
+    assert.equal(pulled.status, 200);
+    assert.match(await pulled.text(), /D1Node-2/);
+    assert.equal(upstreamHits, 2);
+
+    // 6. Workspace draft restore batches D1 blob reads cleanly
+    const ws = await handleWorkerApiRequest(new Request('https://api.workers.dev/api/publish/workspace', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-SubGraft-Management': mgmt },
+      body: JSON.stringify({ includeDrafts: true }),
+    }), env, runtime);
+    assert.equal(ws.status, 200);
+    const wsBody = await ws.json();
+    assert.equal(wsBody.drafts.singbox.config.logLevel, 'error');
+  } finally {
+    rawDb.close();
+  }
+});

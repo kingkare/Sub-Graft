@@ -286,25 +286,60 @@ export function createPublications(options, compileRequest) {
   const pullColumns = 'id, workspace_id, read_digest, manage_digest, owner, client, version, created, last_used, built, built_version, lease_until, lease, binding, artifact, bytes, source_count, source_versions';
   const hasArtifact = (row) => Boolean(row && (row.artifact !== undefined ? row.artifact : Number(row.has_artifact)));
 
-  async function assertCapacity(tx, { change = 0, added = false, owner = '', removedIds = [] }) {
+  async function batchRead(runner, queries) {
+    if (!queries.length) return [];
+    if (typeof runner.batchRead === 'function') return runner.batchRead(queries);
+    const results = [];
+    for (const [sql, params = []] of queries) results.push(await runner.all(sql, ...params));
+    return results;
+  }
+
+  async function assertCapacity(tx, { change = 0, added = false, owner = '', removedIds = [], prefetched = null }) {
     const uniqueRemoved = removedIds.length ? [...new Set(removedIds)] : [];
     const exclude = uniqueRemoved.length ? `id NOT IN (${uniqueRemoved.map(() => '?').join(', ')})` : '';
-    const [usage] = exclude
-      ? await tx.all(`SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_publication WHERE ${exclude}`, ...uniqueRemoved)
-      : await tx.all('SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_publication');
+    const usePrefetched = Boolean(prefetched && !exclude);
+    let usage = usePrefetched ? prefetched.usage : undefined;
+    let snapshots = usePrefetched ? prefetched.snapshots : undefined;
+    let current = usePrefetched ? prefetched.ownerCount : undefined;
+    const queries = [];
+    let usageIdx = -1;
+    let snapIdx = -1;
+    let ownerIdx = -1;
+    if (!usage) {
+      usageIdx = queries.length;
+      queries.push(
+        exclude
+          ? [`SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_publication WHERE ${exclude}`, uniqueRemoved]
+          : ['SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_publication', []],
+      );
+    }
+    if (change > 0 && !snapshots) {
+      snapIdx = queries.length;
+      queries.push(['SELECT COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_source_snapshot', []]);
+    }
+    if (added && !current) {
+      ownerIdx = queries.length;
+      queries.push(
+        exclude
+          ? [`SELECT COUNT(*) AS count FROM subgraft_publication WHERE owner = ? AND ${exclude}`, [owner, ...uniqueRemoved]]
+          : ['SELECT COUNT(*) AS count FROM subgraft_publication WHERE owner = ?', [owner]],
+      );
+    }
+    if (queries.length) {
+      const rows = await batchRead(tx, queries);
+      if (usageIdx >= 0) usage = rows[usageIdx]?.[0];
+      if (snapIdx >= 0) snapshots = rows[snapIdx]?.[0];
+      if (ownerIdx >= 0) current = rows[ownerIdx]?.[0];
+    }
     if (added && Number(usage.count) >= options.maxPublications) {
       throw serviceError(503, '发布存储容量已达上限');
     }
     if (change > 0) {
-      const [snapshots] = await tx.all('SELECT COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_source_snapshot');
       if (Number(usage.bytes) + Number(snapshots.bytes) + change > options.maxDbBytes) {
         throw serviceError(503, '发布存储容量已达上限');
       }
     }
     if (added) {
-      const [current] = exclude
-        ? await tx.all(`SELECT COUNT(*) AS count FROM subgraft_publication WHERE owner = ? AND ${exclude}`, owner, ...uniqueRemoved)
-        : await tx.all('SELECT COUNT(*) AS count FROM subgraft_publication WHERE owner = ?', owner);
       if (Number(current.count) >= options.maxPerOwner) throw serviceError(429, '当前浏览器的发布数量已达上限');
     }
   }
@@ -350,7 +385,7 @@ export function createPublications(options, compileRequest) {
     return vault.read(stored, row.id + ':' + kind);
   }
 
-  async function stageBatch(binding, bindingBlob, id, items, db, vault, { verifyRead = false } = {}) {
+  async function stageBatch(binding, bindingBlob, id, items, db, vault, { verifyRead = false, allowTxWrite = false } = {}) {
     const entries = items.map(({ kind, value }) => {
       const stored = vault.seal(value, id + ':' + kind);
       if (binding.type === 'default') {
@@ -362,6 +397,19 @@ export function createPublications(options, compileRequest) {
     });
     const remote = entries.filter((entry) => !entry.inline);
     if (!remote.length) return entries.map((entry) => entry.result);
+    const totalBytes = remote.reduce((sum, entry) => sum + entry.stored.length, 0);
+    if (allowTxWrite && !verifyRead && objects.canWriteInTransaction?.(binding, totalBytes)) {
+      return entries.map((entry) => (
+        entry.inline
+          ? entry.result
+          : {
+              value: entry.key,
+              bytes: entry.result.bytes,
+              staged: false,
+              txBlob: { binding, key: entry.key, payload: entry.stored },
+            }
+      ));
+    }
     await db.transaction(async (tx) => {
       const [cleanup] = await tx.all('SELECT COUNT(*) AS count FROM subgraft_cleanup');
       if (Number(cleanup.count) + remote.length > options.maxPublications * 8) throw serviceError(503, '存储清理队列已达上限');
@@ -449,13 +497,50 @@ export function createPublications(options, compileRequest) {
     return Object.assign(serviceError(404, '发布不存在或管理凭据无效'), { publicCode: 'PUBLICATION_NOT_FOUND' });
   }
 
-  async function getAccess(db, management, now) {
+  function accessReadQueries(managementDigest, { targetClient = null } = {}) {
+    const cols = targetClient
+      ? `${publicationMetaColumns()}, CASE WHEN client = ? THEN config ELSE '' END AS target_config`
+      : publicationMetaColumns();
+    return [
+      ['SELECT * FROM subgraft_workspace WHERE manage_digest = ?', [managementDigest]],
+      [
+        `SELECT ${cols} FROM subgraft_publication WHERE workspace_id = (SELECT id FROM subgraft_workspace WHERE manage_digest = ?) ORDER BY created, client`,
+        targetClient ? [targetClient, managementDigest] : [managementDigest],
+      ],
+      [
+        `SELECT ${cols} FROM subgraft_publication WHERE manage_digest = ? AND workspace_id IS NULL`,
+        targetClient ? [targetClient, managementDigest] : [managementDigest],
+      ],
+    ];
+  }
+
+  function hydrateAccessRow(row, targetClient) {
+    if (!row || !Object.hasOwn(row, 'target_config')) return row;
+    const { target_config: targetConfig, ...rest } = row;
+    if (targetClient && rest.client === targetClient && targetConfig) {
+      rest.config = targetConfig;
+    }
+    return rest;
+  }
+
+  function resolveAccessFromRows([wsRows, wsPubRows, legacyRows], now, { targetClient = null } = {}) {
+    const workspace = wsRows?.[0];
+    if (workspace) {
+      return {
+        id: workspace.id,
+        workspace,
+        rows: (wsPubRows || []).map((row) => hydrateAccessRow(row, targetClient)),
+      };
+    }
+    const row = hydrateAccessRow(legacyRows?.[0], targetClient);
+    if (row && !expired(row, options, now)) return { id: row.id, rows: [row] };
+    throw missingPublication();
+  }
+
+  async function getAccess(db, management, now, opts = {}) {
     if (validToken(management)) {
-      const managementDigest = digest(management);
-      const workspace = await findWorkspace(db, managementDigest);
-      if (workspace) return { id: workspace.id, workspace, rows: await workspacePublications(db, workspace) };
-      const row = await legacyPublication(db, managementDigest);
-      if (row && !expired(row, options, now)) return { id: row.id, rows: [row] };
+      const rows = await batchRead(db, accessReadQueries(digest(management), opts));
+      return resolveAccessFromRows(rows, now, opts);
     }
     throw missingPublication();
   }
@@ -472,7 +557,8 @@ export function createPublications(options, compileRequest) {
       verification = await verifyChallenge(data, browser);
     }
     const { db, vault } = await open();
-    const access = hasManagement ? await authorizeManagement(db, management, ip) : null;
+    const targetClient = Object.hasOwn(CLIENTS, data?.client) ? data.client : null;
+    const access = hasManagement ? await authorizeManagement(db, management, ip, { targetClient }) : null;
     const input = validate(data, { keepNodes: true });
     const now = Date.now();
     const workspace = access?.workspace;
@@ -483,12 +569,11 @@ export function createPublications(options, compileRequest) {
     const workspaceId = workspace?.id || (proposedDigest && token());
     const publicationOwner = workspace?.owner || owner;
 
-    async function findProposedPublication(database) {
-      if (!proposedDigest) return;
-      const found = await findWorkspace(database, proposedDigest);
+    function resolveProposedFromRows([wsRows, wsPubRows, legacyRows]) {
+      const found = wsRows?.[0];
       const row = found
-        ? (await workspacePublications(database, found)).find(({ client }) => client === input.client)
-        : await legacyPublication(database, proposedDigest);
+        ? (wsPubRows || []).find(({ client }) => client === input.client)
+        : legacyRows?.[0];
       if (!found && !row) return;
       if (!row || row.owner !== owner || row.client !== input.client || expired(row, options, Date.now())) {
         throw serviceError(409, '管理令牌已关联配置，请先使用令牌同步');
@@ -501,13 +586,76 @@ export function createPublications(options, compileRequest) {
       return { readToken, storage: storageMode(storage), version: Number(row.version), verification, reused: true, workspace };
     }
 
-    const existing = await findProposedPublication(db);
-    if (existing) return reusePublication(existing);
     const id = current?.id || token();
     const previous = current && publicationBinding(current, vault);
     const previousBinding = previous?.storage;
+    const rawExplicitNullInfoIds = new Set(
+      (Array.isArray(data.sources) ? data.sources : [])
+        .filter((source) => source && typeof source === 'object' && Object.hasOwn(source, 'info') && source.info === null)
+        .map((source) => String(source.id || '').trim()),
+    );
+    const initialMetaKeys = [...new Set(
+      input.sources.filter((source) => !source.info || !source.updatedAt).map((source) => vault.sourceKey(source.url)),
+    )];
+    const preReadQueries = [];
+    let preProposedIdx = -1;
+    let configBlobIdx = -1;
+    let initialSnapIdx = -1;
+    let savedConfig = null;
+    let externalConfigPromise = null;
+    if (proposedDigest) {
+      preProposedIdx = preReadQueries.length;
+      preReadQueries.push(...accessReadQueries(proposedDigest));
+    }
     if (current) {
-      const savedConfig = await payload(current, 'config', vault, db);
+      if (current.config !== undefined) {
+        if (!current.config) {
+          savedConfig = null;
+        } else if (previousBinding.type === 'default') {
+          savedConfig = vault.read(current.config, current.id + ':config');
+        } else {
+          const readQuery = objects.readQuery?.(previousBinding, current.config);
+          if (readQuery) {
+            configBlobIdx = preReadQueries.length;
+            preReadQueries.push(readQuery);
+          } else {
+            externalConfigPromise = payload(current, 'config', vault, db);
+          }
+        }
+      } else {
+        externalConfigPromise = payload(current, 'config', vault, db);
+      }
+    }
+    if (initialMetaKeys.length) {
+      initialSnapIdx = preReadQueries.length;
+      const placeholders = initialMetaKeys.map(() => '?').join(', ');
+      preReadQueries.push([
+        `SELECT id, version, updated, payload FROM subgraft_source_snapshot WHERE id IN (${placeholders})`,
+        initialMetaKeys,
+      ]);
+    }
+    const [preRows, externalConfig] = await Promise.all([
+      preReadQueries.length ? batchRead(db, preReadQueries) : [],
+      externalConfigPromise,
+    ]);
+    const existing = preProposedIdx >= 0
+      ? resolveProposedFromRows(preRows.slice(preProposedIdx, preProposedIdx + 3))
+      : undefined;
+    if (existing) return reusePublication(existing);
+    if (externalConfigPromise) {
+      savedConfig = externalConfig;
+    } else if (configBlobIdx >= 0) {
+      const parts = preRows[configBlobIdx] || [];
+      if (!parts.length) throw Error('D1 发布对象不存在');
+      savedConfig = vault.read(parts.map(({ payload: chunk }) => chunk).join(''), current.id + ':config');
+    }
+    const snapRowByKey = new Map();
+    if (initialSnapIdx >= 0) {
+      for (const row of preRows[initialSnapIdx] || []) {
+        snapRowByKey.set(row.id, row);
+      }
+    }
+    if (current && savedConfig) {
       const previousById = new Map(savedConfig.sources.map((source) => [source.id, source]));
       for (const source of input.sources) {
         const saved = previousById.get(source.id);
@@ -531,11 +679,71 @@ export function createPublications(options, compileRequest) {
     }
     const needSnapshotMeta = input.sources.filter((source) => !source.info || !source.updatedAt);
     if (needSnapshotMeta.length) {
-      const getCachedSnapshot = snapshotReader(db, vault, { cachedOnly: true });
-      await mapSources(needSnapshotMeta, options.concurrency, async (source) => {
+      const initialKeySet = new Set(initialMetaKeys);
+      const missingKeys = [...new Set(
+        needSnapshotMeta
+          .map((source) => vault.sourceKey(source.url))
+          .filter((sourceKey) => !initialKeySet.has(sourceKey)),
+      )];
+      if (missingKeys.length) {
+        const placeholders = missingKeys.map(() => '?').join(', ');
+        const extraRows = await db.all(
+          `SELECT id, version, updated, payload FROM subgraft_source_snapshot WHERE id IN (${placeholders})`,
+          ...missingKeys,
+        );
+        for (const row of extraRows) snapRowByKey.set(row.id, row);
+      }
+      const candidates = [];
+      const blobKeys = [];
+      for (const source of needSnapshotMeta) {
+        const sourceKey = vault.sourceKey(source.url);
+        const row = snapRowByKey.get(sourceKey);
+        if (!row?.version || !row.payload) continue;
+        const snapTs = Number(row.updated);
+        const srcTs = Date.parse(source.updatedAt);
+        const isNewer = !source.updatedAt || (Number.isFinite(snapTs) && (!Number.isFinite(srcTs) || snapTs > srcTs));
+        const sameTsMayFillInfo =
+          !isNewer &&
+          source.info == null &&
+          !rawExplicitNullInfoIds.has(source.id) &&
+          Number.isFinite(snapTs) &&
+          Number.isFinite(srcTs) &&
+          snapTs === srcTs;
+        if (!isNewer && !sameTsMayFillInfo) continue;
+        candidates.push({ source, row });
+        if (row.payload.startsWith('blob:')) {
+          blobKeys.push(row.payload.slice(5));
+        }
+      }
+      const blobByKey = new Map();
+      if (blobKeys.length) {
+        const uniqueBlobKeys = [...new Set(blobKeys)];
+        const placeholders = uniqueBlobKeys.map(() => '?').join(', ');
+        const blobRows = await db.all(
+          `SELECT object_key, part, payload FROM subgraft_blob WHERE object_key IN (${placeholders}) ORDER BY object_key, part`,
+          ...uniqueBlobKeys,
+        );
+        for (const item of blobRows) {
+          let list = blobByKey.get(item.object_key);
+          if (!list) {
+            list = [];
+            blobByKey.set(item.object_key, list);
+          }
+          list.push(item.payload);
+        }
+      }
+      const decodedByKey = new Map();
+      for (const { source, row } of candidates) {
         try {
-          const snapshot = await getCachedSnapshot(source);
-          if (!snapshot) return;
+          let snapshot = decodedByKey.get(row.id);
+          if (snapshot === undefined) {
+            const sealed = row.payload.startsWith('blob:')
+              ? (blobByKey.get(row.payload.slice(5)) || []).join('')
+              : row.payload;
+            snapshot = sealed ? vault.read(sealed, 'source:' + row.id) : null;
+            decodedByKey.set(row.id, snapshot);
+          }
+          if (!snapshot) continue;
           const snapTs = Date.parse(snapshot.updatedAt);
           const srcTs = Date.parse(source.updatedAt);
           if (!source.updatedAt || (Number.isFinite(snapTs) && (!Number.isFinite(srcTs) || snapTs > srcTs))) {
@@ -545,7 +753,7 @@ export function createPublications(options, compileRequest) {
             source.info = snapshot.info;
           }
         } catch {}
-      });
+      }
       if (Buffer.byteLength(JSON.stringify(input)) > options.maxConfigBytes) throw serviceError(413, '发布配置超过大小限制');
     }
     const checked = await compileRequest({ ...input, mode: "template", structuralOnly: true });
@@ -574,16 +782,58 @@ export function createPublications(options, compileRequest) {
       ? await stageBatch(binding, bindingBlob, id, [
           { kind: "config", value: input },
           { kind: "artifact", value: artifactPayload },
-        ], db, vault)
-      : [await stage(binding, bindingBlob, id, "config", input, db, vault), null];
+        ], db, vault, { allowTxWrite: true })
+      : [await stage(binding, bindingBlob, id, "config", input, db, vault, { allowTxWrite: true }), null];
     const managementToken = !current && !workspaceId ? token() : undefined;
     const rowManagementDigest = !current && digest(managementToken || token());
-    const reused = await db.transaction(async (tx) => {
+    const hasSubmittedArtifact = Boolean(submittedArtifact);
+    const uniqueSourceKeys = !isStatic && hasSubmittedArtifact
+      ? [...new Set(input.sources.map((source) => vault.sourceKey(source.url)))]
+      : [];
+    const commitPrefetch = [];
+    let proposedIdx = -1;
+    let accessIdx = -1;
+    let latestIdx = -1;
+    let ownerExistingIdx = -1;
+    let ownerCountIdx = -1;
+    let sourceVerIdx = -1;
+    if (proposedDigest) {
+      proposedIdx = commitPrefetch.length;
+      commitPrefetch.push(...accessReadQueries(proposedDigest));
+    }
+    if (hasManagement) {
+      accessIdx = commitPrefetch.length;
+      commitPrefetch.push(...accessReadQueries(digest(management)));
+    }
+    if (current) {
+      latestIdx = commitPrefetch.length;
+      commitPrefetch.push(['SELECT * FROM subgraft_publication WHERE id = ?', [id]]);
+    } else if (!workspace && validToken(browser)) {
+      ownerExistingIdx = commitPrefetch.length;
+      commitPrefetch.push([`SELECT ${publicationMetaColumns()} FROM subgraft_publication WHERE owner = ? AND client = ?`, [owner, input.client]]);
+    }
+    const usageIdx = commitPrefetch.length;
+    commitPrefetch.push(['SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_publication', []]);
+    const snapBytesIdx = commitPrefetch.length;
+    commitPrefetch.push(['SELECT COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_source_snapshot', []]);
+    if (!current) {
+      ownerCountIdx = commitPrefetch.length;
+      commitPrefetch.push(['SELECT COUNT(*) AS count FROM subgraft_publication WHERE owner = ?', [publicationOwner]]);
+    }
+    if (uniqueSourceKeys.length) {
+      sourceVerIdx = commitPrefetch.length;
+      const placeholders = uniqueSourceKeys.map(() => '?').join(', ');
+      commitPrefetch.push([`SELECT id, version FROM subgraft_source_snapshot WHERE id IN (${placeholders})`, uniqueSourceKeys]);
+    }
+    const reused = await db.transaction(async (tx, prefetched) => {
+      const rows = prefetched ?? await batchRead(tx, commitPrefetch);
       const removedIds = [];
-      const retry = await findProposedPublication(tx);
+      const retry = proposedIdx >= 0
+        ? resolveProposedFromRows(rows.slice(proposedIdx, proposedIdx + 3))
+        : undefined;
       if (retry) return reusePublication(retry);
       if (hasManagement) {
-        const checked = await getAccess(tx, management, Date.now());
+        const checked = resolveAccessFromRows(rows.slice(accessIdx, accessIdx + 3), Date.now());
         const checkedRow = checked.rows.find(({ client }) => client === input.client);
         if (checked.workspace?.id !== workspace?.id || checkedRow?.id !== selected?.id) throw serviceError(409, '发布已变化，请重试');
         if (!current && checkedRow) {
@@ -592,7 +842,7 @@ export function createPublications(options, compileRequest) {
           removedIds.push(checkedRow.id);
         }
       }
-      const latest = current && (await tx.all('SELECT * FROM subgraft_publication WHERE id = ?', id))[0];
+      const latest = latestIdx >= 0 ? rows[latestIdx]?.[0] : undefined;
       const artifactChanged = Boolean(changeStorage && latest && (
         current.artifact !== undefined
           ? latest.artifact !== current.artifact
@@ -604,35 +854,49 @@ export function createPublications(options, compileRequest) {
         throw serviceError(409, '发布已变化，请重试');
       }
       if (!latest && !workspace && validToken(browser)) {
-        const existing = await tx.all(`SELECT ${publicationMetaColumns()} FROM subgraft_publication WHERE owner = ? AND client = ?`, owner, input.client);
+        const existing = ownerExistingIdx >= 0
+          ? rows[ownerExistingIdx] || []
+          : await tx.all(`SELECT ${publicationMetaColumns()} FROM subgraft_publication WHERE owner = ? AND client = ?`, owner, input.client);
         if (existing.some((row) => !expired(row, options, Date.now()))) {
-          throw serviceError(409, '当前浏览器已有该客户端的发布，请使用已保存的管理令牌或同步令牌');
+          throw serviceError(409, '当前浏览器已有该客户端的发布，请使用已保存的管理令牌或另生成新链接');
         }
-        for (const row of existing) {
-          await removeRow(tx, row);
-          removedIds.push(row.id);
+        if (existing.length) {
+          for (const row of existing) {
+            await removeRow(tx, row);
+            removedIds.push(row.id);
+          }
         }
       }
       const artifactValue = artifact ? artifact.value : latest?.artifact || '';
       const bytes = Buffer.byteLength(bindingBlob) + storedBytes(artifactValue) + config.bytes;
-      await assertCapacity(tx, { change: bytes - Number(latest?.bytes || 0), added: !latest, owner: publicationOwner, removedIds });
+      const prefetchedCapacity = !removedIds.length
+        ? {
+            usage: rows[usageIdx]?.[0],
+            snapshots: rows[snapBytesIdx]?.[0],
+            ownerCount: ownerCountIdx >= 0 ? rows[ownerCountIdx]?.[0] : undefined,
+          }
+        : null;
+      await assertCapacity(tx, { change: bytes - Number(latest?.bytes || 0), added: !latest, owner: publicationOwner, removedIds, prefetched: prefetchedCapacity });
       const nextSourceCount = isStatic ? 0 : input.sources.length;
-      const hasSubmittedArtifact = Boolean(submittedArtifact);
       let nextSourceVersions = null;
       if (isStatic) {
         nextSourceVersions = "{}";
       } else if (hasSubmittedArtifact) {
-        const uniqueKeys = [...new Set(input.sources.map((source) => vault.sourceKey(source.url)))];
         const versions = {};
-        if (uniqueKeys.length) {
-          const placeholders = uniqueKeys.map(() => "?").join(", ");
-          const snaps = await tx.all(`SELECT id, version FROM subgraft_source_snapshot WHERE id IN (${placeholders})`, ...uniqueKeys);
+        if (uniqueSourceKeys.length) {
+          const snaps = rows[sourceVerIdx] || [];
           const snapById = new Map(snaps.map((snap) => [snap.id, snap.version]));
-          for (const sourceKey of uniqueKeys) {
+          for (const sourceKey of uniqueSourceKeys) {
             versions[sourceKey] = String(snapById.get(sourceKey) || "");
           }
         }
         nextSourceVersions = JSON.stringify(versions);
+      }
+      if (config.txBlob) {
+        await objects.writeInTransaction(tx, config.txBlob.binding, config.txBlob.key, config.txBlob.payload);
+      }
+      if (artifact?.txBlob) {
+        await objects.writeInTransaction(tx, artifact.txBlob.binding, artifact.txBlob.key, artifact.txBlob.payload);
       }
       if (latest) {
         const storedSourceVersions = nextSourceVersions ?? latest.source_versions ?? "{}";
@@ -652,17 +916,22 @@ export function createPublications(options, compileRequest) {
       }
       if (config.staged) await tx.all('DELETE FROM subgraft_cleanup WHERE id = ?', config.value);
       if (artifact?.staged) await tx.all('DELETE FROM subgraft_cleanup WHERE id = ?', artifact.value);
-    });
+    }, { prefetch: commitPrefetch });
     return reused || { readToken, managementToken, storage: storageMode(binding), version: Number(current?.version || 0) + 1, verification, workspace: Boolean(workspaceId) };
   }
 
-  async function authorizeManagement(db, management, ip) {
+  async function authorizeManagement(db, management, ip, accessOptions = {}) {
     const now = Date.now();
-    const lookup = (tx) => getAccess(tx, management, now);
+    const lookup = (tx) => getAccess(tx, management, now, accessOptions);
     if (protection?.authorizeManagement) {
       if (!protection.chargesApiInAuthorize) await chargeApi(ip);
+      const valid = validToken(management);
+      const lookupPrefetch = valid ? accessReadQueries(digest(management), accessOptions) : null;
+      const resolveLookup = valid ? (rows) => resolveAccessFromRows(rows, now, accessOptions) : null;
       return protection.authorizeManagement(db, ip, now, lookup, {
         includeApi: Boolean(protection.chargesApiInAuthorize),
+        lookupPrefetch,
+        resolveLookup,
       });
     }
     await chargeApi(ip);
@@ -707,13 +976,66 @@ export function createPublications(options, compileRequest) {
       }
       toLoad.push({ row, version, matches, storage, savedReadToken });
     }
+    const d1BlobsByKey = new Map();
+    if (toLoad.length) {
+      const missingPayloadIds = toLoad
+        .filter(({ row, version }) => row.config === undefined || (hasArtifact(row) && Number(row.built_version) === version && row.artifact === undefined))
+        .map(({ row }) => row.id);
+      if (missingPayloadIds.length) {
+        const placeholders = missingPayloadIds.map(() => '?').join(', ');
+        const payloadRows = await db.all(
+          `SELECT id, config, artifact FROM subgraft_publication WHERE id IN (${placeholders})`,
+          ...missingPayloadIds,
+        );
+        const byId = new Map(payloadRows.map((entry) => [entry.id, entry]));
+        for (const { row } of toLoad) {
+          const found = byId.get(row.id);
+          if (!found) continue;
+          if (row.config === undefined) row.config = found.config ?? '';
+          if (row.artifact === undefined) row.artifact = found.artifact ?? '';
+        }
+      }
+      if (typeof objects.readQuery === 'function') {
+        const d1Keys = [];
+        for (const { row, version } of toLoad) {
+          const { storage: binding } = publicationBinding(row, vault);
+          if (row.config && objects.readQuery(binding, row.config)) d1Keys.push(row.config);
+          if (hasArtifact(row) && Number(row.built_version) === version && row.artifact && objects.readQuery(binding, row.artifact)) {
+            d1Keys.push(row.artifact);
+          }
+        }
+        if (d1Keys.length) {
+          const uniqueKeys = [...new Set(d1Keys)];
+          const placeholders = uniqueKeys.map(() => '?').join(', ');
+          const blobRows = await db.all(
+            `SELECT object_key, part, payload FROM subgraft_blob WHERE object_key IN (${placeholders}) ORDER BY object_key, part`,
+            ...uniqueKeys,
+          );
+          for (const item of blobRows) {
+            let list = d1BlobsByKey.get(item.object_key);
+            if (!list) {
+              list = [];
+              d1BlobsByKey.set(item.object_key, list);
+            }
+            list.push(item.payload);
+          }
+        }
+      }
+    }
+    const readLoadedPayload = async (row, kind) => {
+      const value = row[kind];
+      if (value && d1BlobsByKey.has(value)) {
+        return vault.read(d1BlobsByKey.get(value).join(''), row.id + ':' + kind);
+      }
+      return payload(row, kind, vault, db);
+    };
     const pending = await Promise.all(
       toLoad.map(async (item) => {
         const { row, version } = item;
         const [draft, artifact] = await Promise.all([
-          payload(row, 'config', vault, db),
+          readLoadedPayload(row, 'config'),
           hasArtifact(row) && Number(row.built_version) === version
-            ? payload(row, 'artifact', vault, db).catch(() => undefined)
+            ? readLoadedPayload(row, 'artifact').catch(() => undefined)
             : undefined,
         ]);
         const sources = draft.sources.map(({ remote, ...source }) => source);
@@ -983,12 +1305,24 @@ export function createPublications(options, compileRequest) {
     const result = await compilePublished(input, options, compileRequest, snapshotReader(db, vault));
     const value = buildValidatedArtifact(input.client, result);
     const { storage: binding } = publicationBinding(row, vault);
-    const artifact = await stage(binding, row.binding, row.id, 'artifact', value, db, vault);
-    return db.transaction(async (tx) => {
-      const [latest] = await tx.all('SELECT * FROM subgraft_publication WHERE id = ?', row.id);
+    const artifact = await stage(binding, row.binding, row.id, 'artifact', value, db, vault, { allowTxWrite: true });
+    const finishPrefetch = [
+      ['SELECT * FROM subgraft_publication WHERE id = ?', [row.id]],
+      ['SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_publication', []],
+      ['SELECT COALESCE(SUM(bytes), 0) AS bytes FROM subgraft_source_snapshot', []],
+    ];
+    return db.transaction(async (tx, prefetched) => {
+      const rows = prefetched ?? await batchRead(tx, finishPrefetch);
+      const latest = rows[0]?.[0];
       if (!latest || latest.version !== row.version || latest.lease !== lease) return null;
       const bytes = storedBytes(latest.config) + Buffer.byteLength(latest.binding) + artifact.bytes;
-      await assertCapacity(tx, { change: bytes - Number(latest.bytes) });
+      await assertCapacity(tx, {
+        change: bytes - Number(latest.bytes),
+        prefetched: { usage: rows[1]?.[0], snapshots: rows[2]?.[0] },
+      });
+      if (artifact.txBlob) {
+        await objects.writeInTransaction(tx, artifact.txBlob.binding, artifact.txBlob.key, artifact.txBlob.payload);
+      }
       await enqueue(tx, latest.binding, latest.artifact);
       const sourceVersions = result.isStatic
         ? '{}'
@@ -997,7 +1331,7 @@ export function createPublications(options, compileRequest) {
         artifact.value, bytes, Date.now(), result.isStatic ? 0 : latest.source_count, sourceVersions, '', row.id);
       if (artifact.staged) await tx.all('DELETE FROM subgraft_cleanup WHERE id = ?', artifact.value);
       return value;
-    });
+    }, { prefetch: finishPrefetch });
   }
 
   async function pull(readToken, ip) {
@@ -1120,7 +1454,11 @@ export function createPublications(options, compileRequest) {
     const verification = await verifyChallenge(data, browser);
     const input = validate({ ...data, config: { groups: [], rules: [] } }, { allowInvalidUrls: true });
     const { db, vault } = await open();
-    const getSnapshot = snapshotReader(db, vault, { force: data.force !== false });
+    const force = data.force !== false;
+    const getSnapshot = snapshotReader(db, vault, {
+      force,
+      ...(!force && { minAge: Math.max(options.refreshMs, day) }),
+    });
     const compact = data.allClients === true && data.compact === true;
     const entries = await mapSources(input.sources, options.concurrency, async (source) => {
       const { id } = source;

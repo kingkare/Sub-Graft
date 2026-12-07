@@ -559,18 +559,19 @@ export function createPublicationController({
     }
     batchPublishing.value = true;
     try {
-      const firstNeedingNodes = targets.find(([client]) => {
+      const needingNodes = targets.filter(([client]) => {
         const config = state.project.clients[client];
         return (
           embedsSubscriptionNodes(client, config) &&
           hasUncachedSubscriptionSources?.(client)
         );
       });
-      if (firstNeedingNodes && ensureSubscriptionNodes) {
+      if (needingNodes.length && ensureSubscriptionNodes) {
         await ensureSubscriptionNodes({
-          client: firstNeedingNodes[0],
+          client: needingNodes[0][0],
           force: false,
           silent: true,
+          allClients: needingNodes.length > 1,
         });
         if (scopeBackendKey() !== startScopeBackend) {
           throw Error(tr("当前项目或后端已切换", "The active project or backend has changed"));

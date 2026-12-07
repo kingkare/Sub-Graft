@@ -23,6 +23,7 @@ export function toPostgresPlaceholders(sql) {
 export function createOptimisticSqlDb({
   execute,
   executeBatch,
+  executeReadBatch,
   ensureReady = async () => {},
   close = () => {},
   notReadyMessage = '发布数据库尚未初始化',
@@ -32,6 +33,25 @@ export function createOptimisticSqlDb({
     if (isRead(sql)) return execute(sql, params);
     const [, result] = await executeBatch([[advanceRevision, []], [sql, params]]);
     return result || [];
+  }
+
+  async function runReadBatch(queries) {
+    if (!queries.length) return [];
+    await ensureReady();
+    if (queries.some(([sql]) => !isRead(sql))) {
+      throw Error('批量读取仅支持 SELECT 查询');
+    }
+    if (queries.length === 1) {
+      return [await execute(queries[0][0], queries[0][1] || [])];
+    }
+    if (typeof executeReadBatch === 'function') {
+      return executeReadBatch(queries);
+    }
+    const results = [];
+    for (const [sql, params = []] of queries) {
+      results.push(await execute(sql, params));
+    }
+    return results;
   }
 
   async function revision() {
@@ -44,20 +64,49 @@ export function createOptimisticSqlDb({
 
   return {
     all,
-    async transaction(run) {
+    batchRead: runReadBatch,
+    async transaction(run, { prefetch } = {}) {
       await ensureReady();
+      const prefetchQueries = Array.isArray(prefetch) && prefetch.length ? prefetch : null;
+      if (prefetchQueries && prefetchQueries.some(([sql]) => !isRead(sql))) {
+        throw Error('事务预读仅支持 SELECT 查询');
+      }
       for (let attempt = 0; attempt < 8; attempt++) {
         if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 15 * attempt));
-        const prior = await revision();
+        let prior;
+        let prefetched;
+        if (prefetchQueries && typeof executeReadBatch === 'function') {
+          const [revRows, ...rest] = await executeReadBatch([[readRevision, []], ...prefetchQueries]);
+          const value = revRows?.[0]?.flag;
+          if (value === null || value === undefined) throw busyError(503, notReadyMessage);
+          prior = Number(value);
+          prefetched = rest;
+        } else {
+          prior = await revision();
+          if (prefetchQueries) {
+            prefetched = await runReadBatch(prefetchQueries);
+          }
+        }
         const writes = [];
+        let extraReads = 0;
         const result = await run({
           async all(sql, ...params) {
-            if (isRead(sql)) return all(sql, ...params);
+            if (isRead(sql)) {
+              extraReads++;
+              return all(sql, ...params);
+            }
             writes.push([sql, params]);
             return [];
           },
-        });
+          async batchRead(queries) {
+            if (queries.length) extraReads++;
+            return runReadBatch(queries);
+          },
+        }, prefetched);
         if (!writes.length) {
+          if (prefetchQueries && typeof executeReadBatch === 'function' && extraReads === 0) {
+            return result;
+          }
           if (await revision() !== prior) continue;
           return result;
         }
@@ -167,9 +216,9 @@ export function openLibsqlDatabase({ databaseUrl, authToken = '', schemaStatemen
     return decodeLibsqlRows(first.response?.result);
   }
 
-  async function executeBatch(queries) {
+  async function runLibsqlBatch(queries, beginSql) {
     if (!queries.length) return [];
-    const steps = [{ stmt: { sql: 'BEGIN IMMEDIATE' } }];
+    const steps = [{ stmt: { sql: beginSql } }];
     for (let i = 0; i < queries.length; i++) {
       const [sql, params = []] = queries[i];
       steps.push({
@@ -204,6 +253,9 @@ export function openLibsqlDatabase({ databaseUrl, authToken = '', schemaStatemen
     return queries.map((_, idx) => decodeLibsqlRows(stepResults[idx + 1]));
   }
 
+  const executeBatch = (queries) => runLibsqlBatch(queries, 'BEGIN IMMEDIATE');
+  const executeReadBatch = (queries) => runLibsqlBatch(queries, 'BEGIN');
+
   let initPromise;
   async function ensureReady() {
     if (!Array.isArray(schemaStatements) || !schemaStatements.length) return;
@@ -219,6 +271,7 @@ export function openLibsqlDatabase({ databaseUrl, authToken = '', schemaStatemen
   return createOptimisticSqlDb({
     execute,
     executeBatch,
+    executeReadBatch,
     ensureReady,
     notReadyMessage: 'libSQL 发布数据库尚未初始化',
   });
@@ -301,6 +354,7 @@ export function openNeonHttpDatabase({ databaseUrl, schemaStatements = [], fetch
   return createOptimisticSqlDb({
     execute,
     executeBatch,
+    executeReadBatch: executeBatch,
     ensureReady,
     notReadyMessage: 'PostgreSQL 发布数据库尚未初始化',
   });

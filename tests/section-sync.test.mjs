@@ -13,6 +13,25 @@ import {
 } from "../src/shared/model.js";
 import { syncSectionToConfig } from "../src/shared/section-sync.js";
 
+test("sing-box fixed members survive section sync and later subscription growth", () => {
+  const config = defaultClient("singbox");
+  const node = (tag) => ({ type: "socks", tag, server: "node.example", server_port: 1080, _subIds: ["feed"] });
+  config.nodes = [node("First")];
+  config.groups.push({ id: "fixed", name: "Fixed", type: "select", includeSubscriptions: [], members: ["First", "PROXY"] });
+  const original = compile(config, "singbox", { mode: "full" });
+  assert.deepEqual(original.errors, []);
+  const section = extractConfigSection(original, "singbox", "groups");
+  const synced = syncSectionToConfig("singbox", "groups", section.text, config, [], { mode: "full" });
+  assert.deepEqual(synced.errors, []);
+  const fixed = synced.config.groups.find(({ name }) => name === "Fixed");
+  assert.deepEqual(fixed.includeSubscriptions, []);
+  assert.deepEqual(fixed.members, ["First", "PROXY"]);
+  synced.config.nodes.push(node("Second"));
+  const rebuilt = compile(synced.config, "singbox", { mode: "full" });
+  assert.deepEqual(rebuilt.errors, []);
+  assert.deepEqual(rebuilt.config.outbounds.find(({ tag }) => tag === "Fixed").outbounds, ["First", "PROXY"]);
+});
+
 test("full preview sync clears stale sectionOverrides.preview across clients and reconciles all sections", () => {
   // Clash: stale preview override differs in general + inbounds; edit general only
   const clash = createPreset("clash", "routing");

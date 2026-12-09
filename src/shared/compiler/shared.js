@@ -654,25 +654,6 @@ export function normalizeSingboxPortRange(token) {
   return `${a}:${b}`;
 }
 
-export function classifySingboxRuleType(
-  rule,
-  matchKeys,
-  { allowRuleSetClashMode = false, fallback = "native" } = {},
-) {
-  if (!rule || typeof rule !== "object") return fallback;
-  if (rule.type === "logical") return fallback;
-  const matched = matchKeys.filter((k) => rule[k] !== undefined);
-  if (
-    allowRuleSetClashMode &&
-    matched.length === 2 &&
-    matched.includes("rule_set") &&
-    matched.includes("clash_mode")
-  ) {
-    return "rule_set";
-  }
-  return matched.length === 1 ? matched[0] : fallback;
-}
-
 export function extractSingboxDialerFields(
   o = {},
   tagAliasFn = (x) => x,

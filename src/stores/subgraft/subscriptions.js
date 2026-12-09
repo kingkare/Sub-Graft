@@ -85,6 +85,28 @@ export function subscriptionNodes(source, client) {
   return raw?.liveNodesByClient?.[client] ?? raw?.nodesByClient?.[client];
 }
 
+export function inlineNodeEntries(subscriptions, client, existingNodes, manualLabel) {
+  const manual = { id: SUBSCRIPTION_MANUAL_ID, name: manualLabel, nodes: [] };
+  const sources = new Map();
+  const uncached = new Map();
+  for (const source of toRaw(subscriptions) || []) {
+    const cached = toRaw(subscriptionNodes(source, client));
+    const entry = { id: source.id, name: source.name, nodes: cached ?? [] };
+    sources.set(source.id, entry);
+    if (cached == null) uncached.set(source.id, entry.nodes);
+  }
+  for (const node of toRaw(existingNodes) || []) {
+    const ids = nodeSubscriptionIds(node);
+    let known = false;
+    for (const id of ids) {
+      if (sources.has(id)) known = true;
+      uncached.get(id)?.push(node);
+    }
+    if (!known || ids.includes(SUBSCRIPTION_MANUAL_ID)) manual.nodes.push(node);
+  }
+  return [manual, ...sources.values()];
+}
+
 export function filterManualNodes(nodes, subs = []) {
   const subIds = new Set((toRaw(subs) || []).map((s) => s.id));
   return (toRaw(nodes) || []).filter((node) => {
@@ -120,7 +142,7 @@ function replaceManualNodes(subs, clientKey, currentNodes, nextManualNodes) {
   );
 }
 
-export function mergeSubscriptionNodes(subs, clientKey, existing = [], { keepUncached = false } = {}) {
+export function mergeSubscriptionNodes(subs, clientKey, existing = [], { keepUncached = false, invalidatedId } = {}) {
   const rawSubs = toRaw(subs) || [];
   const rawExisting = toRaw(existing) || [];
   const validSubIds = new Set(rawSubs.map(({ id }) => id));
@@ -145,7 +167,7 @@ export function mergeSubscriptionNodes(subs, clientKey, existing = [], { keepUnc
     }
     if (cachedIds) {
       for (const id of ids) {
-        if (id !== SUBSCRIPTION_MANUAL_ID && validSubIds.has(id) && !cachedIds.has(id)) {
+        if (id !== SUBSCRIPTION_MANUAL_ID && id !== invalidatedId && validSubIds.has(id) && !cachedIds.has(id)) {
           keptIds.push(id);
         }
       }
@@ -474,7 +496,13 @@ export function createSubscriptionController({
               return { fetched: 0, notices: [], skipped: false };
             }
             const restEntries = sources.length > 1
-              ? (await Promise.all(sources.slice(1).map(fetchSingle))).flat()
+              ? (await Promise.all(sources.slice(1).map(async (source) => {
+                  try {
+                    return await fetchSingle(source);
+                  } catch (error) {
+                    return [{ id: source.id, error: error.message || tr("订阅获取失败", "Failed to fetch subscription") }];
+                  }
+                }))).flat()
               : [];
             if (state.project !== project || project.backend !== base) {
               return { fetched: 0, notices: [], skipped: false };
@@ -644,26 +672,7 @@ export function createSubscriptionController({
   function mergedInlineNodes(client = state.project.client) {
     const config = toRaw(state.project.clients[client]);
     if (!config) return [];
-    const subs = toRaw(state.project.subscriptions) || [];
-    const subIds = new Set(subs.map((sub) => sub.id));
-    const existingNodes = toRaw(config.nodes) || [];
-    const manual = existingNodes.filter((node) => {
-      const ids = nodeSubscriptionIds(node);
-      return !ids.length || ids.includes(SUBSCRIPTION_MANUAL_ID) || ids.every((id) => !subIds.has(id));
-    });
-    const entries = [
-      { id: SUBSCRIPTION_MANUAL_ID, name: tr("手工节点", "Manual Nodes"), nodes: manual },
-      ...subs.map((rawSub) => {
-        const sub = toRaw(rawSub);
-        return {
-          id: sub.id,
-          name: sub.name,
-          nodes:
-            toRaw(subscriptionNodes(sub, client)) ??
-            existingNodes.filter((node) => nodeSubscriptionIds(node).includes(sub.id)),
-        };
-      }),
-    ];
+    const entries = inlineNodeEntries(state.project.subscriptions, client, config.nodes, tr("手工节点", "Manual Nodes"));
     const reserved = ["DIRECT", "REJECT", ...(config.groups || []).map(({ name }) => name)];
     return mergeNodes(client, entries, reserved);
   }
@@ -801,9 +810,9 @@ export function createSubscriptionController({
         id: prev.id,
         ...(prev.url === trimmedUrl
           ? {}
-          : { nodesByClient: {}, liveNodesByClient: {}, nodeCounts: {}, info: null, updatedAt: null }),
+          : { nodesByClient: {}, liveNodesByClient: {}, nodeCounts: {}, info: null, warnings: [], updatedAt: null }),
       };
-      rebuildClientNodes();
+      if (prev.url !== trimmedUrl) rebuildClientNodes(prev.id);
     } else {
       state.project.subscriptions.push(entry);
     }
@@ -828,9 +837,9 @@ export function createSubscriptionController({
     save({ immediatePersist: true });
   }
 
-  function rebuildClientNodes() {
+  function rebuildClientNodes(invalidatedId) {
     for (const [client, config] of Object.entries(state.project.clients)) {
-      config.nodes = mergeSubscriptionNodes(state.project.subscriptions, client, config.nodes, { keepUncached: true });
+      config.nodes = mergeSubscriptionNodes(state.project.subscriptions, client, config.nodes, { keepUncached: true, invalidatedId });
     }
   }
 

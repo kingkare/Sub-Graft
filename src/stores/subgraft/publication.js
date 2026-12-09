@@ -277,11 +277,13 @@ export function createPublicationController({
     if (!hasActiveBackend(base)) throw Error(tr("尚未配置发布后端，请先添加自定义后端地址", "No publishing backend configured. Please add a custom backend URL first."));
     const cacheKey = resolveApiBase(base);
     const cached = health.get(cacheKey);
+    if (cached?.pending) return cached.promise;
     if (!cached || fresh || Date.now() >= cached.expiresAt) {
-      const entry = { expiresAt: Date.now() + HEALTH_TTL_MS, promise: null };
+      const entry = { pending: true, expiresAt: 0, promise: null };
       entry.promise = backendApi("/api/health", undefined, undefined, base)
         .then((info) => {
           if (!info.ok || info.version !== 2) throw Error(tr("此地址未运行兼容的 SubGraft 后端", "This URL is not running a compatible SubGraft backend"));
+          entry.pending = false;
           entry.expiresAt = Date.now() + HEALTH_TTL_MS;
           return info;
         })

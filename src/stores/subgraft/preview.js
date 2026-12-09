@@ -5,7 +5,6 @@ import {
   clone,
   embedsSubscriptionNodes,
   excludesSubscriptionNodes,
-  nodeSubscriptionIds,
   onlyManualNodes,
   usesRemoteSubscriptions,
   withoutRemoteNodes,
@@ -17,7 +16,7 @@ import {
   validateConfigText,
 } from "../../shared/compiler.js";
 import { download } from "../../utils/backup.js";
-import { subscriptionNodes } from "./subscriptions.js";
+import { inlineNodeEntries } from "./subscriptions.js";
 
 const COMPILE_DEBOUNCE_MS = 120;
 const LARGE_COMPILE_DEBOUNCE_MS = 250;
@@ -95,25 +94,7 @@ export function createPreviewController({
         reserved,
       );
     } else {
-      const subs = toRaw(state.project.subscriptions) || [];
-      const subIds = new Set(subs.map((sub) => sub.id));
-      const manual = existingNodes.filter((node) => {
-        const ids = nodeSubscriptionIds(node);
-        return !ids.length || ids.includes(SUBSCRIPTION_MANUAL_ID) || ids.every((id) => !subIds.has(id));
-      });
-      const entries = [
-        { id: SUBSCRIPTION_MANUAL_ID, name: tr("手工节点", "Manual Nodes"), nodes: manual },
-        ...subs.map((rawSub) => {
-          const sub = toRaw(rawSub);
-          return {
-            id: sub.id,
-            name: sub.name,
-            nodes:
-              toRaw(subscriptionNodes(sub, client)) ??
-              existingNodes.filter((node) => nodeSubscriptionIds(node).includes(sub.id)),
-          };
-        }),
-      ];
+      const entries = inlineNodeEntries(state.project.subscriptions, client, existingNodes, tr("手工节点", "Manual Nodes"));
       config.nodes = mergeNodes(client, entries, reserved);
     }
     return { config, remoteSubscriptions };

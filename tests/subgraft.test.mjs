@@ -23,6 +23,61 @@ import {
 } from "../src/shared/model.js";
 import { createPreset } from "../src/server/presets.mjs";
 
+test("concurrent forced backend checks share one request but a later check is fresh", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return Response.json({ ok: true, version: 2 });
+  });
+  await Promise.all([store.backendInfo(), store.backendInfo(undefined, true), store.backendInfo(undefined, true)]);
+  assert.equal(calls, 1);
+  await store.backendInfo(undefined, true);
+  assert.equal(calls, 2);
+});
+
+test("changing a source URL removes only that membership, even if its refresh fails", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  const project = store.state.project;
+  project.subscriptions = [
+    { id: "one", name: "One", url: "https://one.example/old" },
+    { id: "two", name: "Two", url: "https://two.example/" },
+  ];
+  project.clients.clash.nodes = [
+    { name: "Old", _subIds: ["one"] },
+    { name: "Shared", _subIds: ["one", "two"] },
+    { name: "Manual", _subIds: ["one", SUBSCRIPTION_MANUAL_ID] },
+  ];
+  t.mock.method(globalThis, "fetch", async (url) => String(url).endsWith("/api/health")
+    ? Response.json({ ok: true, version: 2 })
+    : Response.json({ entries: [{ id: "one", error: "上游不可用" }] }));
+  store.saveSource(0, { name: "One", url: "https://one.example/new" });
+  await store.refreshSources(0);
+  assert.deepEqual(project.clients.clash.nodes.map(({ name, _subIds }) => [name, _subIds]), [
+    ["Shared", ["two"]], ["Manual", [SUBSCRIPTION_MANUAL_ID]],
+  ]);
+});
+
+test("single-source fallback keeps successes when another source fails", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  const project = store.state.project;
+  project.subscriptions = ["first", "broken", "last"].map((id) => ({ id, name: id, url: "https://nodes.example/" + id }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url).endsWith("/api/health")) return Response.json({ ok: true, version: 2 });
+    const { sources, allClients } = JSON.parse(init.body);
+    if (allClients) throw new TypeError("Failed to fetch");
+    const { id } = sources[0];
+    if (id === "broken") return Response.json({ error: "上游不可用" }, { status: 503 });
+    return Response.json({ entries: [{ id, nodes: [{ name: id }] }] });
+  });
+  await store.refreshSources();
+  assert.deepEqual(project.clients.clash.nodes.map(({ name }) => name), ["first", "last"]);
+  assert.match(project.clients.clash.nodeWarnings.join(" "), /broken.*上游不可用/);
+});
+
 test("first-time backend selection keeps prompting until explicitly dismissed", (t) => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const data = new Map();

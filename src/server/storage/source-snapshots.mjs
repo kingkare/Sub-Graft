@@ -11,21 +11,23 @@ export function createSourceSnapshots(options, charge, checkCapacity) {
   const freshFor = Math.max(0, Number(options.refreshMs) || 0);
   const retention = Math.max(86400000, freshFor * 2);
 
-  async function readPayload(runner, row) {
+  async function read(runner, row, vault) {
     if (!row?.version || !row.payload) return null;
-    if (!row.payload.startsWith(blobPrefix)) return row.payload;
-    const parts = await runner.all(
-      'SELECT payload FROM subgraft_blob WHERE object_key = ? ORDER BY part',
-      row.payload.slice(blobPrefix.length),
-    );
-    if (!parts.length) return null;
-    return parts.map(({ payload }) => payload).join('');
-  }
-
-  async function read(tx, row, vault) {
-    const sealed = await readPayload(tx, row);
-    if (!sealed) return null;
-    return { ...vault.read(sealed, 'source:' + row.id), key: row.id, version: row.version };
+    let sealed = row.payload;
+    let version = row.version;
+    if (sealed.startsWith(blobPrefix)) {
+      const parts = await runner.all(
+        `SELECT s.version, CASE WHEN s.payload LIKE 'blob:%' THEN b.payload ELSE s.payload END AS payload
+         FROM subgraft_source_snapshot s LEFT JOIN subgraft_blob b
+         ON s.payload LIKE 'blob:%' AND b.object_key = substr(s.payload, 6)
+         WHERE s.id = ? ORDER BY b.part`,
+        row.id,
+      );
+      if (!parts.length || !parts[0].payload) return null;
+      version = parts[0].version;
+      sealed = parts.map(({ payload }) => payload).join('');
+    }
+    return { ...vault.read(sealed, 'source:' + row.id), key: row.id, version };
   }
 
   async function readSnapshotByKey(db, key, vault) {
@@ -33,10 +35,7 @@ export function createSourceSnapshots(options, charge, checkCapacity) {
       'SELECT id, version, updated, lease, lease_until, bytes, payload FROM subgraft_source_snapshot WHERE id = ?',
       key,
     );
-    if (!row || !row.version) return null;
-    const sealed = await readPayload(db, row);
-    if (!sealed) return null;
-    return { ...vault.read(sealed, 'source:' + row.id), key: row.id, version: row.version };
+    return read(db, row, vault);
   }
 
   async function get(source, { db, vault, force = false, cachedOnly = false, minAge = 0 }) {

@@ -435,7 +435,7 @@ export function syncSingbox(section, parsed, c, options) {
           id: existing?.id || uid(),
           name: String(o.tag || ""),
           type: o.type === "selector" ? "select" : "url-test",
-          ...syncGroupMembers(membersRaw, existing, c, nodeTags, "PROXY", extraNodeNames),
+          ...syncGroupMembers(membersRaw, existing, c, nodeTags, undefined, extraNodeNames),
           ...(existing?.omitWhenEmpty ? { omitWhenEmpty: true } : {}),
           ...(existing?.requireMembers ? { requireMembers: true } : {}),
           filter: existing?.filter || "",

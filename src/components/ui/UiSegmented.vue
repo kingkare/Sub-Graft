@@ -25,8 +25,8 @@ function setOptRef(val, el) {
 const normalized = computed(() =>
   props.options.map((item) =>
     Array.isArray(item)
-      ? [String(item[0]), String(item[1])]
-      : [String(item), String(item)],
+      ? [item[0], String(item[1])]
+      : [item, String(item)],
   ),
 );
 
@@ -38,7 +38,7 @@ const effective = computed(() => {
   ) {
     return props.omitValue;
   }
-  return String(v ?? "");
+  return v ?? "";
 });
 
 const indicator = useSlidingIndicator(

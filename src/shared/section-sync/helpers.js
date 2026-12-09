@@ -21,6 +21,9 @@ export function syncGroupMembers(names, existing, config, nodeNames, placeholder
       ),
     };
   }
+  if (!existingSubs.length && !names.includes(placeholder)) {
+    return { includeSubscriptions: [], members: [...names] };
+  }
   const includesNodes = names.includes(placeholder) || names.some((name) => nodeNames.has(name));
   let includeSubscriptions = existingSubs;
   if (includesNodes && !existingSubs.length) includeSubscriptions = [SUBSCRIPTION_ALL_ID];

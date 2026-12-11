@@ -4,12 +4,14 @@ dialog.subgraft-modal {
   transform: translateY(8px) scale(0.98);
   transition:
     opacity var(--dur-normal) var(--ease-subgraft),
-    transform var(--dur-normal) var(--ease-subgraft),
-    display var(--dur-normal) allow-discrete,
-    overlay var(--dur-normal) allow-discrete;
+    transform var(--dur-normal) var(--ease-subgraft);
 }
 
-dialog.subgraft-modal[open] {
+dialog.subgraft-modal[open][data-open="false"] {
+  pointer-events: none;
+}
+
+dialog.subgraft-modal[open][data-open="true"] {
   opacity: 1;
   transform: none;
 }
@@ -18,25 +20,11 @@ dialog.subgraft-modal::backdrop {
   opacity: 0;
   background: var(--backdrop);
   backdrop-filter: blur(5px);
-  transition:
-    opacity var(--dur-normal) ease,
-    display var(--dur-normal) allow-discrete,
-    overlay var(--dur-normal) allow-discrete;
+  transition: opacity var(--dur-normal) ease;
 }
 
-dialog.subgraft-modal[open]::backdrop {
+dialog.subgraft-modal[open][data-open="true"]::backdrop {
   opacity: 1;
-}
-
-@starting-style {
-  dialog.subgraft-modal[open] {
-    opacity: 0;
-    transform: translateY(8px) scale(0.98);
-  }
-
-  dialog.subgraft-modal[open]::backdrop {
-    opacity: 0;
-  }
 }
 
 .subgraft-collapse {

@@ -3,6 +3,8 @@ import {
   BUILTIN_TEMPLATE_NAMES,
   CLIENTS,
   SUBSCRIPTION_ALL_ID,
+  isSingboxClient,
+  isSingboxLx,
   supportsOptionalSubscriptionNodes,
   supportsRemoteSubscriptions,
   templatesFor,
@@ -169,6 +171,25 @@ export function newSingboxInbound(type = "mixed", index = 1) {
       port: 7893 + (index > 1 ? index - 1 : 0),
       network: "",
       udpMapping: false,
+      tcpFastOpen: false,
+      tcpMultiPath: false,
+      udpFragment: false,
+    };
+  if (type === "trusttunnel")
+    return {
+      id: uid(),
+      type: "trusttunnel",
+      enabled: true,
+      tag: "trusttunnel-in" + suffix,
+      listen: "::",
+      port: 443 + (index > 1 ? index - 1 : 0),
+      username: "",
+      password: "",
+      network: "",
+      quicCongestionControl: "bbr",
+      tlsServerName: "",
+      tlsCertPath: "",
+      tlsKeyPath: "",
       tcpFastOpen: false,
       tcpMultiPath: false,
       udpFragment: false,
@@ -376,6 +397,42 @@ export function newXrayExtraInbound(type = "socks", index = 1) {
     // FinalMask inbound source IP filter
     allowedSourceIPs: "",
     blockedSourceIPs: "",
+  };
+}
+
+export function defaultSingboxLx() {
+  return {
+    detourMode: "default",
+    detourMtuAlign: "",
+    detourStripMode: "default",
+    detourStripTlsFragment: "",
+    detourStripTlsSpoof: "",
+    detourStripTlsKernel: "",
+    detourStripTlsEngine: "",
+    detourExceptOutbounds: "",
+    sniffGuardEnabled: false,
+    sniffGuardOverride: false,
+    sniffGuardSniMismatch: "",
+    sniffGuardOutboundTypes: "",
+    sniffGuardDetourType: "",
+    sniffGuardTlsMethod: "",
+    sniffGuardTlsDelay: "",
+    sniffGuardTlsPersist: false,
+    sniffGuardQuicMethod: "",
+    sniffGuardQuicDelay: "",
+    sniffGuardQuicPersist: false,
+    masqueIdleTimeout: "",
+    trusttunnelIdleTimeout: "",
+    wgReadDatagramCount: "",
+    wgSendByMtu: true,
+    wgConnectedSocket: false,
+    wgIdleEnabled: false,
+    wgIdleSuspend: "",
+    wgIdleSuspendReachable: "",
+    wgIdleTeardown: "",
+    wgIdleLazyBuild: false,
+    wgIdleBuildMax: "",
+    wgIdleBuildOverflow: "",
   };
 }
 
@@ -657,11 +714,12 @@ export function defaultClient(id) {
       },
     };
 
-  if (id === "singbox")
+  if (isSingboxClient(id))
     return {
       ...base,
       version: "1.15",
       ruleDownload: "PROXY",
+      ...(isSingboxLx(id) ? { lx: defaultSingboxLx() } : {}),
       general: {
         logDisabled: false,
         logOutput: "",
@@ -1012,8 +1070,11 @@ export function migrateSingboxNativeRouteAnchors(config) {
   return config;
 }
 
-export function hydratePresetConfig(raw, mode = "simple") {
+export function hydratePresetConfig(raw, mode = "simple", client = "") {
   const config = migrateSingboxNativeRouteAnchors(structuredClone(raw));
+  if (isSingboxLx(client)) {
+    config.lx = { ...defaultSingboxLx(), ...(config.lx || {}) };
+  }
   for (const entries of [
     config.rules,
     config.groups,
@@ -1052,7 +1113,7 @@ export function defaultRoutingPreset(client) {
   config.rules = [
     { ...newRule(), name: "本地网络直连", type: "ip_cidr", values: "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16", policy: "DIRECT" },
     { ...newRule(), name: "国内域名直连", type: "domain_suffix", values: "cn", policy: "DIRECT" },
-    ...(client === "singbox"
+    ...(isSingboxClient(client)
       ? []
       : [{ ...newRule(), name: "中国 IP 直连", type: "geoip", values: "CN", policy: "DIRECT" }]),
   ];
@@ -1101,7 +1162,7 @@ export function applyTemplate(project, id, presetConfig = null) {
   const c = custom
     ? clone(custom.config)
     : presetConfig
-      ? hydratePresetConfig(presetConfig, id)
+      ? hydratePresetConfig(presetConfig, id, key)
       : id === "routing"
         ? defaultRoutingPreset(key)
         : defaultClient(key);

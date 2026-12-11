@@ -2,11 +2,13 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
-import { groupIncludedSubscriptions } from "@/shared/model.js";
+import { groupIncludedSubscriptions, isSingboxClient, isSingboxLx } from "@/shared/model.js";
 import { matchGroupNodes } from "@/shared/compiler.js";
 import UiField from "@/components/ui/UiField.vue";
+import UiMultiSelect from "@/components/ui/UiMultiSelect.vue";
 import UiToggleRow from "@/components/ui/UiToggleRow.vue";
 import UiDisclosure from "@/components/ui/UiDisclosure.vue";
+import FormattedLabel from "@/components/ui/FormattedLabel.vue";
 import GroupSubscriptionsEditor from "@/components/subgraft/GroupSubscriptionsEditor.vue";
 import PolicyMembersEditor from "@/components/subgraft/PolicyMembersEditor.vue";
 
@@ -18,7 +20,17 @@ const props = defineProps({
 const store = useSubGraft();
 const { t } = useI18n();
 const client = computed(() => store.state.project.client);
+const isSingbox = computed(() => isSingboxClient(client.value));
+const isLx = computed(() => isSingboxLx(client.value));
 const c = computed(() => store.cfg.value);
+
+const lxUrltestModeOptions = computed(() => [
+  ["fastest", t("fastest（最低延迟）", "Fastest")],
+  ["balancer", t("balancer（负载均衡）", "Balancer")],
+  ["failover", t("failover（故障转移）", "Failover")],
+]);
+
+const lxStickyHashOptions = ["process", "domain", "source_ip", "dest_ip", "dest_port"];
 
 const strategyOptions = computed(() => [
   ["consistent-hashing", t("consistent-hashing", "Consistent Hashing")],
@@ -27,7 +39,7 @@ const strategyOptions = computed(() => [
 ]);
 
 const defaultMemberOptions = computed(() => {
-  if (client.value !== "singbox" || props.item.type !== "select") return [];
+  if (!isSingbox.value || props.item.type !== "select") return [];
   const g = props.item;
   const selfName = String(g.name || "").trim();
   const seen = new Set();
@@ -93,7 +105,7 @@ function setMeta(key, value) {
       @commit="store.endEditGroup()"
     />
     <UiField
-      :label="client === 'singbox' ? t('测速间隔（秒或时长）', 'Test Interval (seconds or duration)') : t('测速间隔（秒）', 'Test Interval (s)')"
+      :label="isSingbox ? t('测速间隔（秒或时长）', 'Test Interval (seconds or duration)') : t('测速间隔（秒）', 'Test Interval (s)')"
       :model-value="item.interval"
       @update:model-value="item.interval = $event"
       @typing="store.saveTyping(`group-int:${item.id}`, { markCustom: true })"
@@ -178,7 +190,7 @@ function setMeta(key, value) {
 
   <!-- sing-box selector / urltest extras -->
   <UiDisclosure
-    v-else-if="client === 'singbox'"
+    v-else-if="isSingbox"
     :disclosure-key="`group-more-${item.id}`"
     :title="t('更多出站组参数', 'More Outbound Group Settings')"
   >
@@ -198,8 +210,22 @@ function setMeta(key, value) {
       />
       <template v-else>
         <UiField
+          v-if="isLx"
+          :label="t('调度模式 · mode (LX)', 'Dispatch Mode (LX)')"
+          :model-value="item.urltestMode || ''"
+          :options="lxUrltestModeOptions"
+          omit-value="fastest"
+          inline
+          wide
+          compact
+          @update:model-value="item.urltestMode = $event"
+          @commit="store.save({ markCustom: true })"
+        />
+        <UiField
+          v-if="!isLx || !item.urltestMode || item.urltestMode === 'fastest'"
           :label="t('延迟容差（ms）· tolerance', 'Latency Tolerance (ms)')"
           :model-value="item.tolerance"
+          :disabled="Boolean(isLx && item.toleranceHold)"
           type="number"
           placeholder="50"
           @update:model-value="item.tolerance = $event"
@@ -214,8 +240,52 @@ function setMeta(key, value) {
           @typing="store.saveTyping(`group-idle:${item.id}`, { markCustom: true })"
           @commit="store.endEditGroup()"
         />
+        <template v-if="isLx && item.urltestMode === 'balancer'">
+          <UiField
+            :label="t('节点池大小 · balancer.pool', 'Pool Size')"
+            :model-value="item.balancerPool ?? ''"
+            type="number"
+            placeholder="3"
+            @update:model-value="item.balancerPool = $event"
+            @typing="store.saveTyping(`group-bpool:${item.id}`, { markCustom: true })"
+            @commit="store.endEditGroup()"
+          />
+          <UiField
+            :label="t('池延迟容差（ms）· balancer.pool_tolerance', 'Pool Tolerance (ms)')"
+            :model-value="item.balancerPoolTolerance ?? ''"
+            type="number"
+            placeholder="0"
+            @update:model-value="item.balancerPoolTolerance = $event"
+            @typing="store.saveTyping(`group-bptol:${item.id}`, { markCustom: true })"
+            @commit="store.endEditGroup()"
+          />
+          <div v-if="!item.balancerStickyDisabled" class="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
+            <div class="inline-flex flex-wrap items-baseline gap-x-1 text-sm leading-snug font-medium text-ink">
+              <FormattedLabel :text="t('粘性哈希键 · balancer.sticky_hash', 'Sticky Hash Keys')" />
+            </div>
+            <UiMultiSelect
+              :model-value="Array.isArray(item.balancerStickyHash) ? item.balancerStickyHash : []"
+              :options="lxStickyHashOptions"
+              :placeholder="t('默认 process + domain', 'Default: process + domain')"
+              :aria-label="t('粘性哈希键', 'Sticky hash keys')"
+              @update:model-value="item.balancerStickyHash = $event || []; store.save({ markCustom: true })"
+            />
+          </div>
+        </template>
       </template>
     </div>
+    <UiToggleRow
+      v-if="isLx && item.type === 'url-test' && (!item.urltestMode || item.urltestMode === 'fastest')"
+      :label="t('锁定当前节点直到失败 · tolerance: false (LX)', 'Hold Current Node Until Failure (tolerance: false)')"
+      :model-value="Boolean(item.toleranceHold)"
+      @update:model-value="item.toleranceHold = $event; if ($event) item.tolerance = ''; store.save({ markCustom: true })"
+    />
+    <UiToggleRow
+      v-if="isLx && item.type === 'url-test' && item.urltestMode === 'balancer'"
+      :label="t('禁用粘性哈希 · sticky_hash: none', 'Disable Sticky Hash (none)')"
+      :model-value="Boolean(item.balancerStickyDisabled)"
+      @update:model-value="item.balancerStickyDisabled = $event; if ($event) item.balancerStickyHash = []; store.save({ markCustom: true })"
+    />
     <UiToggleRow
       :label="t('切换时断开已有连接 · interrupt_exist_connections', 'Interrupt Existing Connections on Switch')"
       :model-value="Boolean(item.interruptExistConnections)"

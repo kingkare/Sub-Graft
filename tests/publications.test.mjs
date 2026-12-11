@@ -8,7 +8,7 @@ import YAML from 'yaml';
 import { createServer } from '../src/server/server.mjs';
 import { publicationOptions } from '../src/server/publications.mjs';
 import { createPreset } from '../src/server/presets.mjs';
-import { CLIENTS, newRule } from '../src/shared/model.js';
+import { CLIENTS, isSingboxClient, newRule } from '../src/shared/model.js';
 import { compile, mergeNodes, parseNodes } from '../src/shared/compiler.js';
 import { fetchSource, parseUpstream, parseUserinfo, userinfoHeader } from '../src/server/subscriptions.mjs';
 import { openDatabase } from '../src/server/storage/database.mjs';
@@ -654,7 +654,7 @@ test('one workspace token manages all six clients and rotates with the selected 
     const publications = new Map();
     for (const [index, client] of endpoints.entries()) {
       const input = { client, config: createPreset(client, 'simple') };
-      if (client === 'singbox') input.sources = [source('one', 'Workspace')];
+      if (isSingboxClient(client)) input.sources = [source('one', 'Workspace')];
       const created = index === 0
         ? await post(url + '/api/publish', { ...input, newManagementToken: oldToken }, undefined, firstBrowser)
         : await post(url + '/api/publish', input, oldToken, secondBrowser);
@@ -2961,5 +2961,100 @@ test('schema.sql creates composite (owner, client) and workspace (touched) index
     assert.ok(!upgraded.includes('subgraft_publication_owner'));
   } finally {
     legacy.close();
+  }
+});
+
+test('sing-box-lx publishes independently from vanilla sing-box and parses VLESS+XHTTP, VLESS encryption, and AmneziaWG nodes', async () => {
+  const vlessXhttp = 'vless://00000000-0000-4000-8000-000000000001@xhttp.example:443'
+    + '?security=reality&sni=example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcdef12&fp=chrome'
+    + '&type=xhttp&mode=packet-up&host=cdn.example.com&path=%2Fxhttp&encryption=mlkem768x25519plus.native.0rtt.pub#LX-XHTTP';
+  const vlessTcp = 'vless://00000000-0000-4000-8000-000000000002@tcp.example:443'
+    + '?security=reality&sni=example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcdef12&fp=chrome&type=tcp#Common-TCP';
+  const subText = Buffer.from([vlessXhttp, vlessTcp].join('\n')).toString('base64');
+
+  // 1. Vanilla singbox skips XHTTP node, while singbox-lx retains BOTH nodes with xhttp transport & encryption!
+  const sbParsed = await parseUpstream(subText, 'singbox');
+  assert.deepEqual(sbParsed.nodes.map((n) => n.tag), ['Common-TCP']);
+  assert.equal(sbParsed.warnings.length, 1);
+
+  const lxParsed = await parseUpstream(subText, 'singbox-lx');
+  assert.deepEqual(lxParsed.nodes.map((n) => n.tag), ['LX-XHTTP', 'Common-TCP']);
+  assert.deepEqual(lxParsed.warnings, []);
+  const xhttpNode = lxParsed.nodes.find((n) => n.tag === 'LX-XHTTP');
+  assert.equal(xhttpNode.type, 'vless');
+  assert.equal(xhttpNode.encryption, 'mlkem768x25519plus.native.0rtt.pub');
+  assert.equal(xhttpNode.transport?.type, 'xhttp');
+  assert.equal(xhttpNode.transport?.mode, 'packet-up');
+  assert.equal(xhttpNode.transport?.path, '/xhttp');
+
+  // 2. Clash YAML with AmneziaWG (amnezia-wg-option) preserves AWG parameters on singbox-lx
+  const awgClashYaml = YAML.stringify({
+    proxies: [
+      {
+        name: 'AWG-Feed',
+        type: 'wireguard',
+        server: '198.51.100.33',
+        port: 51820,
+        ip: '10.66.0.2',
+        'private-key': 'wg-priv-feed',
+        'public-key': 'wg-pub-feed',
+        'pre-shared-key': 'wg-psk-feed',
+        mtu: 1280,
+        'amnezia-wg-option': {
+          jc: 4,
+          jmin: 40,
+          jmax: 70,
+          s1: 15,
+          s2: 20,
+          h1: 1001,
+          h2: 2002,
+          h3: 3003,
+          h4: 4004,
+          i1: '<r 16>',
+        },
+      },
+    ],
+  });
+  const awgParsed = await parseUpstream(awgClashYaml, 'singbox-lx');
+  assert.equal(awgParsed.nodes.length, 1);
+  assert.equal(awgParsed.nodes[0].tag, 'AWG-Feed');
+  assert.equal(awgParsed.nodes[0].jc, 4);
+  assert.equal(awgParsed.nodes[0].s1, 15);
+  assert.equal(awgParsed.nodes[0].h1, 1001);
+  assert.equal(awgParsed.nodes[0].i1, '<r 16>');
+
+  // 3. Independent publications for singbox and singbox-lx in the same workspace get separate /s/<token> links
+  const app = createServer({ sqlitePath: ':memory:', request: async () => good(subText) });
+  const origin = await listen(app);
+  try {
+    const feed = [source('lx-feed', 'LXFeed')];
+    const sbConfig = createPreset('singbox', 'simple');
+    const lxConfig = createPreset('singbox-lx', 'simple');
+    lxConfig.lx.detourMode = 'custom';
+    lxConfig.lx.detourMtuAlign = 'clamp';
+
+    const wsToken = 'w'.repeat(32);
+    const pubSbRes = await post(origin + '/api/publish', { client: 'singbox', config: sbConfig, sources: feed, newManagementToken: wsToken });
+    assert.equal(pubSbRes.status, 201);
+    const pubSb = await pubSbRes.json();
+
+    const pubLxRes = await post(
+      origin + '/api/publish',
+      { client: 'singbox-lx', config: lxConfig, sources: feed },
+      wsToken,
+    );
+    assert.equal(pubLxRes.status, 201);
+    const pubLx = await pubLxRes.json();
+    assert.notEqual(pubSb.url, pubLx.url);
+
+    const sbPull = JSON.parse(await (await fetch(pubSb.url)).text());
+    const lxPull = JSON.parse(await (await fetch(pubLx.url)).text());
+    assert.equal('lx' in sbPull, false);
+    assert.deepEqual(sbPull.outbounds.filter((o) => o.type === 'vless').map((o) => o.tag), ['Common-TCP']);
+
+    assert.deepEqual(lxPull.lx, { detour: { mtu_align: 'clamp' } });
+    assert.deepEqual(lxPull.outbounds.filter((o) => o.type === 'vless').map((o) => o.tag), ['LX-XHTTP', 'Common-TCP']);
+  } finally {
+    await close(app);
   }
 });

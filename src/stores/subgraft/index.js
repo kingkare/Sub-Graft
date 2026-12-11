@@ -167,6 +167,8 @@ export function createSubGraftStore() {
     toast,
     openRulePicker: repository.openRulePicker,
     syncSubscriptionNodes: subscriptions.syncSubscriptionNodes,
+    clearClientManualText: subscriptions.clearClientManualText,
+    rememberSubCache: persistence.rememberSubCache,
   });
 
   const backup = createBackupController({

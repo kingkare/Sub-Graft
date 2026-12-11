@@ -1,7 +1,7 @@
 import { clone } from "./defaults.js";
 
 const SENSITIVE_KEY_PATTERN =
-  "api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|refresh[_-]?token|x[_-]?api[_-]?key|x[_-]?auth[_-]?token|proxy[_-]?authorization|set[_-]?cookie|cookie|private[_-]?key(?:[_-]?passphrase)?|pre[_-]?shared[_-]?key|preshared[_-]?key|salamander[_-]?password|reality[_-]?mldsa65[_-]?seed|mldsa65[_-]?seed|tls[_-]?ech[_-]?server[_-]?keys|ech[_-]?server[_-]?keys|ca[_-]?p12|ca[_-]?passphrase|obfs[_-]?password|token|secret|password|passphrase|uuid|psk|users|accounts|authentication|authorization|auth(?:[_-]?str)?|credentials?|p12|pass";
+  "api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|refresh[_-]?token|x[_-]?api[_-]?key|x[_-]?auth[_-]?token|proxy[_-]?authorization|set[_-]?cookie|cookie|private[_-]?key(?:[_-]?passphrase)?|pre[_-]?shared[_-]?key|preshared[_-]?key|header[_-]?protection[_-]?key|salamander[_-]?password|reality[_-]?mldsa65[_-]?seed|mldsa65[_-]?seed|tls[_-]?ech[_-]?server[_-]?keys|ech[_-]?server[_-]?keys|ca[_-]?p12|ca[_-]?passphrase|obfs[_-]?password|token|secret|password|passphrase|uuid|psk|users|accounts|authentication|authorization|auth(?:[_-]?str)?|credentials?|p12|pass";
 
 const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const UUID_EXACT_RE = new RegExp(`^${UUID_PATTERN}$`, "i");
@@ -132,6 +132,7 @@ function stripClientSecrets(rawClient) {
   if (!rawClient || typeof rawClient !== "object") return rawClient;
   const {
     nodes: _nodes,
+    nodeOrder: _nodeOrder,
     nodeWarnings: _nodeWarnings,
     sectionOverrides: _sectionOverrides,
     advanced: _advanced,
@@ -143,6 +144,11 @@ function stripClientSecrets(rawClient) {
   c.nodes = [];
   c.nodeWarnings = [];
   c.sectionOverrides = {};
+  if (c.entryEnabled && typeof c.entryEnabled === "object" && !Array.isArray(c.entryEnabled)) {
+    for (const key of Object.keys(c.entryEnabled)) {
+      if (key.startsWith("nodes:")) delete c.entryEnabled[key];
+    }
+  }
   for (const entries of Object.values(c.nativeExtensionEntries || {})) {
     if (!Array.isArray(entries)) continue;
     for (const entry of entries) {
@@ -156,6 +162,9 @@ function stripClientSecrets(rawClient) {
       if ("obfsPassword" in g) g.obfsPassword = "";
       if ("uuid" in g) g.uuid = "";
       if ("username" in g) g.username = "";
+      if ("privateKey" in g) g.privateKey = "";
+      if ("preSharedKey" in g) g.preSharedKey = "";
+      if ("headerProtectionKey" in g) g.headerProtectionKey = "";
       if (g.nativeObject && typeof g.nativeObject === "object") {
         stripSensitiveObject(g.nativeObject);
       }
@@ -164,6 +173,12 @@ function stripClientSecrets(rawClient) {
       }
       if (hasSensitiveText(g.values)) {
         g.values = "";
+      }
+      if (typeof g.rewrite === "string" && hasSensitiveText(g.rewrite)) {
+        g.rewrite = "";
+      }
+      if (typeof g.transportExtra === "string" && hasSensitiveText(g.transportExtra)) {
+        g.transportExtra = "";
       }
     }
   }

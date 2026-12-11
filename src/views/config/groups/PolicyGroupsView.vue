@@ -8,6 +8,8 @@ import {
   SUBSCRIPTION_MANUAL_ID,
   groupIncludedSubscriptions,
   isEntryEnabled,
+  isSingboxClient,
+  isSingboxLx,
   singboxOutboundTypes,
   supportsRemoteSubscriptions,
 } from "@/shared/model.js";
@@ -31,6 +33,8 @@ import RemoteSubscriptionsPanel from "./RemoteSubscriptionsPanel.vue";
 const store = useSubGraft();
 const { t, locale } = useI18n();
 const client = computed(() => store.state.project.client);
+const isSingbox = computed(() => isSingboxClient(client.value));
+const isLx = computed(() => isSingboxLx(client.value));
 const c = computed(() => store.cfg.value);
 const supportsRemote = computed(() => supportsRemoteSubscriptions(client.value));
 
@@ -59,8 +63,8 @@ const subNameMap = computed(
 const dnsServerOptions = computed(() => getResolverOptions(c.value));
 
 const groupTypeOptions = computed(() => {
-  if (client.value === "singbox") {
-    return singboxOutboundTypes(locale.value);
+  if (isSingbox.value) {
+    return singboxOutboundTypes(locale.value, client.value);
   }
   if (client.value === "quantumultx") {
     return [
@@ -79,11 +83,11 @@ const groupTypeOptions = computed(() => {
 });
 
 const isSingboxGroup = (g) =>
-  client.value !== "singbox" || SINGBOX_GROUP_TYPES.has(g.type);
-const isSingboxDirect = (g) => client.value === "singbox" && g.type === "direct";
-const isSingboxCustom = (g) => client.value === "singbox" && g.type === "custom";
+  !isSingbox.value || SINGBOX_GROUP_TYPES.has(g.type);
+const isSingboxDirect = (g) => isSingbox.value && g.type === "direct";
+const isSingboxCustom = (g) => isSingbox.value && g.type === "custom";
 const isSingboxProtocol = (g) =>
-  client.value === "singbox" &&
+  isSingbox.value &&
   !SINGBOX_GROUP_TYPES.has(g.type) &&
   g.type !== "direct" &&
   g.type !== "custom";
@@ -96,9 +100,14 @@ const QX_GROUP_TYPE_BADGES = {
 };
 
 function groupTypeBadge(g) {
-  if (client.value === "singbox") {
+  if (isSingbox.value) {
     if (g.type === "select") return "selector";
-    if (g.type === "url-test") return "urltest";
+    if (g.type === "url-test") {
+      if (isLx.value && g.urltestMode && g.urltestMode !== "fastest") {
+        return `urltest · ${g.urltestMode}`;
+      }
+      return "urltest";
+    }
     if (g.type === "custom") return "JSON";
   }
   if (client.value === "quantumultx" && Object.hasOwn(QX_GROUP_TYPE_BADGES, g.type)) {
@@ -154,9 +163,21 @@ function groupPreview(g) {
     );
   }
   if (isSingboxProtocol(g)) {
+    if (g.type === "chain") {
+      return (g.members || []).join(" → ") || t("代理链", "Proxy Chain");
+    }
+    if (g.type === "impair") {
+      return (
+        [g.impairProfile, g.impairRate, g.impairDelay, g.impairLoss]
+          .filter(Boolean)
+          .join(" · ") || t("网络损伤测试", "Network Impair")
+      );
+    }
     return (
       [
         g.server ? `${g.server}${g.serverPort ? `:${g.serverPort}` : ""}` : "",
+        g.type === "masque" ? g.profile || "cloudflare" : "",
+        g.type === "trusttunnel" ? (g.quic ? "HTTP/3" : "HTTP/2") : "",
         g.detour ? `${t("detour", "Outbound")}: ${g.detour}` : "",
         g.network || "",
       ]
@@ -208,20 +229,43 @@ const groupEntries = computed(() =>
   ),
 );
 
-const SINGBOX_USER_PASS_TYPES = new Set(["socks", "http", "naive", "ssh"]);
+const SINGBOX_USER_PASS_TYPES = new Set(["socks", "http", "naive", "ssh", "trusttunnel"]);
 const SINGBOX_PASSWORD_TYPES = new Set([
-  "socks", "http", "naive", "ssh",
+  "socks", "http", "naive", "ssh", "trusttunnel",
   "shadowsocks", "trojan", "hysteria2", "anytls", "shadowtls", "tuic",
 ]);
 const SINGBOX_UUID_TYPES = new Set(["vmess", "vless", "tuic"]);
 const SINGBOX_NETWORK_TYPES = new Set([
-  "socks", "shadowsocks", "vmess", "trojan", "vless", "hysteria", "hysteria2", "tuic",
+  "socks", "shadowsocks", "vmess", "trojan", "vless", "hysteria", "hysteria2", "tuic", "trusttunnel",
 ]);
-const SINGBOX_SERVERLESS_TYPES = new Set(["tor", "bridge", "tailcat"]);
+const SINGBOX_SERVERLESS_TYPES = new Set(["tor", "bridge", "tailcat", "impair", "chain"]);
 const SINGBOX_HYSTERIA2_FIELDS = [
   "serverPorts", "hopInterval", "hopIntervalMax",
   "upMbps", "downMbps", "obfsType", "obfsPassword", "bbrProfile",
   "tlsEnabled", "tlsServerName", "tlsInsecure", "tlsAlpn",
+];
+const SINGBOX_LX_MASQUE_FIELDS = [
+  "profile", "vhttp", "uri", "privateKey", "publicKey", "ip", "ipv6", "mtu",
+  "idleTimeout", "keepAlivePeriod", "networkList",
+  "tlsServerName", "tlsDisableSni", "tlsInsecure", "tlsFragment", "tlsRecordFragment", "tlsFragmentFallbackDelay",
+];
+const SINGBOX_LX_TRUSTTUNNEL_FIELDS = [
+  "quic", "quicCongestionControl", "healthCheck", "idleTimeout",
+  "tlsEnabled", "tlsServerName", "tlsInsecure", "tlsAlpn", "tlsUtlsFingerprint", "tlsFragment", "tlsRecordFragment",
+];
+const SINGBOX_LX_IMPAIR_FIELDS = [
+  "impairProfile", "impairRate", "impairQueue", "impairDelay", "impairJitter",
+  "impairLoss", "impairLossBurst", "impairSeed", "impairStart",
+];
+const SINGBOX_LX_WIREGUARD_FIELDS = [
+  "wgSystem", "mtu", "address", "privateKey", "publicKey", "preSharedKey", "allowedIps", "persistentKeepalive",
+  "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4",
+  "i1", "i2", "i3", "i4", "i5", "awgId", "awgIp", "awgIb",
+  "headerProtectionKey", "contentPaddingAddition", "rekeyAfterTime", "rekeyTimeout",
+  "rejectAfterTime", "keepaliveTimeout", "maxHandshakeAttempts", "randomTrailers", "disableCookies",
+];
+const SINGBOX_LX_XHTTP_FIELDS = [
+  "transportType", "xhttpMode", "xhttpHost", "xhttpPath", "xhttpPaddingBytes", "xhttpNoGrpcHeader",
 ];
 const SINGBOX_DIRECT_EXTRA_DIALER_FIELDS = [
   "bindInterface", "inet4BindAddress", "inet6BindAddress", "bindAddressNoPort",
@@ -243,7 +287,7 @@ function clearFields(obj, keys) {
 function onGroupTypeChange(g, nextType) {
   const prevType = g.type;
   g.type = nextType;
-  if (client.value === "singbox" && prevType !== nextType) {
+  if (isSingbox.value && prevType !== nextType) {
     const isGroup = SINGBOX_GROUP_TYPES.has(nextType);
     const isDirect = nextType === "direct";
     const isCustom = nextType === "custom";
@@ -257,15 +301,34 @@ function onGroupTypeChange(g, nextType) {
     if (!SINGBOX_UUID_TYPES.has(nextType)) delete g.uuid;
     if (nextType !== "shadowsocks") delete g.method;
     if (!SINGBOX_NETWORK_TYPES.has(nextType)) delete g.network;
-    if (nextType !== "hysteria2") {
+    if (nextType !== "vless") delete g.encryption;
+    if (!["vless", "vmess", "trojan"].includes(nextType)) clearFields(g, SINGBOX_LX_XHTTP_FIELDS);
+    if (nextType !== "chain") delete g.rewrite;
+    if (nextType !== "hysteria2" && nextType !== "masque" && nextType !== "trusttunnel") {
       clearFields(g, SINGBOX_HYSTERIA2_FIELDS);
-    } else if (!g.tlsEnabled) {
+    }
+    if (nextType === "hysteria2" && !g.tlsEnabled) g.tlsEnabled = true;
+    if (prevType === "masque") clearFields(g, SINGBOX_LX_MASQUE_FIELDS);
+    if (prevType === "trusttunnel") clearFields(g, SINGBOX_LX_TRUSTTUNNEL_FIELDS);
+    if (prevType === "impair") clearFields(g, SINGBOX_LX_IMPAIR_FIELDS);
+    if (prevType === "wireguard") clearFields(g, SINGBOX_LX_WIREGUARD_FIELDS);
+    if (nextType === "masque") {
+      g.profile ??= "cloudflare";
+      g.vhttp ??= "auto";
+      g.serverPort ??= 443;
+      g.mtu ??= 1280;
+    } else if (nextType === "trusttunnel") {
+      g.serverPort ??= 443;
       g.tlsEnabled = true;
+      g.tlsUtlsFingerprint ??= "chrome";
+    } else if (nextType === "wireguard") {
+      g.mtu ??= 1280;
+      g.allowedIps ??= "0.0.0.0/0\n::/0";
     }
     if (!isDirect) {
       clearFields(g, SINGBOX_DIRECT_EXTRA_DIALER_FIELDS);
     }
-    if (isGroup || isCustom) {
+    if (isGroup || isCustom || nextType === "chain") {
       clearFields(g, SINGBOX_BASIC_DIALER_FIELDS);
     }
     if (nextType !== "select") {
@@ -285,7 +348,7 @@ function onGroupTypeChange(g, nextType) {
 
 <template>
   <div class="space-y-4">
-    <SectionHeader :title="client === 'singbox' ? t('策略组与出站', 'Groups & Outbounds') : t('策略组', 'Policy Groups')" />
+    <SectionHeader :title="isSingbox ? t('策略组与出站', 'Groups & Outbounds') : t('策略组', 'Policy Groups')" />
 
     <UiTabs
       v-if="supportsRemote"
@@ -353,17 +416,17 @@ function onGroupTypeChange(g, nextType) {
               <!-- 50/50 split between name/tag and group/outbound type -->
               <div class="grid grid-cols-1 items-end gap-x-3 gap-y-2.5 sm:grid-cols-2">
                 <UiField
-                  :label="client === 'singbox' ? t('出站标签 · tag', 'Outbound Tag') : t('策略组名称', 'Group Name')"
+                  :label="isSingbox ? t('出站标签 · tag', 'Outbound Tag') : t('策略组名称', 'Group Name')"
                   :model-value="entry.item.name"
                   @update:model-value="entry.item.name = $event"
                   @typing="store.saveTyping(`group-name:${entry.item.id}`, { markCustom: true })"
                   @commit="store.endEditGroup()"
                 />
                 <UiField
-                  :label="client === 'singbox' ? t('出站类型 · type', 'Outbound Type') : t('组类型', 'Group Type')"
+                  :label="isSingbox ? t('出站类型 · type', 'Outbound Type') : t('组类型', 'Group Type')"
                   :model-value="entry.item.type"
                   :options="groupTypeOptions"
-                  :dropdown="client === 'singbox'"
+                  :dropdown="isSingbox"
                   compact
                   @update:model-value="onGroupTypeChange(entry.item, $event)"
                 />
@@ -386,7 +449,7 @@ function onGroupTypeChange(g, nextType) {
 
         <NativeExtensionsPanel
           section-key="groups"
-          :title="client === 'singbox' ? t('策略组与出站', 'Groups & Outbounds') : t('策略组', 'Policy Groups')"
+          :title="isSingbox ? t('策略组与出站', 'Groups & Outbounds') : t('策略组', 'Policy Groups')"
         />
       </div>
     </Transition>

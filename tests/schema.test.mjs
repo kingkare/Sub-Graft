@@ -1059,3 +1059,42 @@ test('sing-box 1.15 nested oneOf completion resolves inbounds/outbounds/services
   const loonCmt = '[General]\n# dns-s';
   assert.equal(editorCompletion(loonCmt, loonCmt.length, { client: 'loon', format: 'conf', scope: 'full' }), null);
 });
+
+test('sing-box-lx schema overlays LX root, outbounds, endpoints, DNS group, XHTTP, and LAN sniffers without mutating vanilla singbox', () => {
+  // Root lx schema exists only on singbox-lx
+  const lxDetour = schemaAt('singbox-lx', ['lx', 'detour']);
+  assert.ok(lxDetour && lxDetour.properties?.mtu_align);
+  assert.deepEqual(schemaAt('singbox', ['lx']), {});
+
+  // Root completion includes lx for singbox-lx but not singbox
+  const rootText = '{\n  ""\n}';
+  const rootPos = rootText.indexOf('""') + 1;
+  const lxRootComp = editorCompletion(rootText, rootPos, { client: 'singbox-lx', format: 'json', scope: 'full' });
+  const sbRootComp = editorCompletion(rootText, rootPos, { client: 'singbox', format: 'json', scope: 'full' });
+  assert.ok((lxRootComp?.fields || []).includes('lx'));
+  assert.equal((sbRootComp?.fields || []).includes('lx'), false);
+
+  // Outbound types include chain, masque, trusttunnel, impair for singbox-lx
+  const outText = '{\n  "outbounds": [\n    {\n      "type": ""\n    }\n  ]\n}';
+  const outPos = outText.indexOf('""') + 1;
+  const lxOutComp = editorCompletion(outText, outPos, { client: 'singbox-lx', format: 'json', scope: 'full' });
+  const sbOutComp = editorCompletion(outText, outPos, { client: 'singbox', format: 'json', scope: 'full' });
+  for (const t of ['chain', 'masque', 'trusttunnel', 'impair']) {
+    assert.ok((lxOutComp?.fields || []).includes(t), 'expected LX outbound type ' + t);
+    assert.equal((sbOutComp?.fields || []).includes(t), false, 'vanilla singbox should not include ' + t);
+  }
+
+  // Inbound types include trusttunnel for singbox-lx
+  const inbText = '{\n  "inbounds": [\n    {\n      "type": ""\n    }\n  ]\n}';
+  const inbPos = inbText.indexOf('""') + 1;
+  const lxInbComp = editorCompletion(inbText, inbPos, { client: 'singbox-lx', format: 'json', scope: 'full' });
+  const sbInbComp = editorCompletion(inbText, inbPos, { client: 'singbox', format: 'json', scope: 'full' });
+  assert.ok((lxInbComp?.fields || []).includes('trusttunnel'));
+  assert.equal((sbInbComp?.fields || []).includes('trusttunnel'), false);
+
+  // DNS server types include group for singbox-lx
+  const dnsText = '{\n  "dns": {\n    "servers": [\n      {\n        "type": ""\n      }\n    ]\n  }\n}';
+  const dnsPos = dnsText.indexOf('""') + 1;
+  const lxDnsComp = editorCompletion(dnsText, dnsPos, { client: 'singbox-lx', format: 'json', scope: 'full' });
+  assert.ok((lxDnsComp?.fields || []).includes('group'));
+});

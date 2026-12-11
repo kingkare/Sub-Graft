@@ -3,6 +3,7 @@ import {
   SINGBOX_INBOUND_TYPES,
   SINGBOX_OUTBOUND_TYPES,
   SINGBOX_ROUTE_ACTIONS,
+  defaultSingboxLx,
   uid,
   newRule,
   newSingboxInbound,
@@ -12,6 +13,14 @@ import {
   SINGBOX_DNS_ACTION_MANAGED_KEYS,
   SINGBOX_DNS_RULE_MATCH_KEYS,
   SINGBOX_HYSTERIA2_OUTBOUND_KEYS,
+  SINGBOX_LX_CHAIN_KEYS,
+  SINGBOX_LX_DNS_GROUP_KEYS,
+  SINGBOX_LX_IMPAIR_KEYS,
+  SINGBOX_LX_MASQUE_KEYS,
+  SINGBOX_LX_TRUSTTUNNEL_INBOUND_KEYS,
+  SINGBOX_LX_TRUSTTUNNEL_KEYS,
+  SINGBOX_LX_URLTEST_KEYS,
+  SINGBOX_LX_WIREGUARD_KEYS,
   SINGBOX_MANAGED_DNS_SERVER_KEYS,
   SINGBOX_MANAGED_INBOUND_KEYS,
   SINGBOX_MANAGED_OUTBOUND_KEYS,
@@ -46,6 +55,132 @@ const SINGBOX_DNS_MATCH_KEY_SET = new Set(SINGBOX_DNS_RULE_MATCH_KEYS);
 const SINGBOX_ROUTE_MATCH_KEY_SET = new Set(SINGBOX_STRUCTURED_ROUTE_MATCH_KEYS);
 
 const MANAGED_DNS_SERVER_KEY_SET = new Set(SINGBOX_MANAGED_DNS_SERVER_KEYS);
+const MANAGED_LX_DNS_GROUP_KEY_SET = new Set([
+  ...SINGBOX_MANAGED_DNS_SERVER_KEYS,
+  ...SINGBOX_LX_DNS_GROUP_KEYS,
+]);
+const MANAGED_LX_INBOUND_KEY_SET = new Set([
+  ...SINGBOX_MANAGED_INBOUND_KEYS,
+  ...SINGBOX_LX_TRUSTTUNNEL_INBOUND_KEYS,
+]);
+const MANAGED_LX_URLTEST_KEY_SET = new Set([
+  ...SINGBOX_MANAGED_OUTBOUND_KEYS,
+  ...SINGBOX_LX_URLTEST_KEYS,
+]);
+const MANAGED_LX_CHAIN_KEY_SET = new Set(SINGBOX_LX_CHAIN_KEYS);
+const MANAGED_LX_WIREGUARD_KEY_SET = new Set([
+  ...SINGBOX_MANAGED_OUTBOUND_KEYS,
+  ...SINGBOX_DIALER_JSON_KEYS,
+  ...SINGBOX_LX_WIREGUARD_KEYS,
+]);
+
+function syncSingboxLxBlock(parsedLx, c) {
+  const nextLx = defaultSingboxLx();
+  if (!parsedLx || typeof parsedLx !== "object" || Array.isArray(parsedLx)) {
+    c.lx = nextLx;
+    if (c.nativeBase?.lx) {
+      delete c.nativeBase.lx;
+      if (!Object.keys(c.nativeBase).length) delete c.nativeBase;
+    }
+    return;
+  }
+  const wg = parsedLx.wg;
+  if (wg && typeof wg === "object" && !Array.isArray(wg)) {
+    if (wg.idle && typeof wg.idle === "object" && !Array.isArray(wg.idle)) {
+      nextLx.wgIdleEnabled = true;
+      nextLx.wgIdleSuspend = wg.idle.suspend ? String(wg.idle.suspend) : "";
+      nextLx.wgIdleSuspendReachable = wg.idle.suspend_reachable
+        ? String(wg.idle.suspend_reachable)
+        : "";
+      nextLx.wgIdleTeardown = wg.idle.teardown ? String(wg.idle.teardown) : "";
+      nextLx.wgIdleLazyBuild = boolVal(wg.idle.lazy_build, false);
+      nextLx.wgIdleBuildMax = intVal(wg.idle.build_max, "");
+      nextLx.wgIdleBuildOverflow = wg.idle.build_overflow ? String(wg.idle.build_overflow) : "";
+    }
+    if (wg.buffers && typeof wg.buffers === "object" && !Array.isArray(wg.buffers)) {
+      nextLx.wgReadDatagramCount = intVal(wg.buffers.read_datagram_count, "");
+      nextLx.wgSendByMtu = wg.buffers.send_by_mtu !== false;
+    }
+    nextLx.wgConnectedSocket = boolVal(wg.connected_socket, false);
+  }
+  if (parsedLx.masque && typeof parsedLx.masque === "object") {
+    nextLx.masqueIdleTimeout = parsedLx.masque.idle_timeout
+      ? String(parsedLx.masque.idle_timeout)
+      : "";
+  }
+  if (parsedLx.trusttunnel && typeof parsedLx.trusttunnel === "object") {
+    nextLx.trusttunnelIdleTimeout = parsedLx.trusttunnel.idle_timeout
+      ? String(parsedLx.trusttunnel.idle_timeout)
+      : "";
+  }
+  if (parsedLx.detour === false) {
+    nextLx.detourMode = "disabled";
+  } else if (parsedLx.detour && typeof parsedLx.detour === "object" && !Array.isArray(parsedLx.detour)) {
+    nextLx.detourMode = "custom";
+    nextLx.detourMtuAlign = parsedLx.detour.mtu_align ? String(parsedLx.detour.mtu_align) : "";
+    if (parsedLx.detour.strip === false) {
+      nextLx.detourStripMode = "disabled";
+    } else if (
+      parsedLx.detour.strip &&
+      typeof parsedLx.detour.strip === "object" &&
+      parsedLx.detour.strip.filters?.tls &&
+      typeof parsedLx.detour.strip.filters.tls === "object"
+    ) {
+      nextLx.detourStripMode = "custom";
+      const tls = parsedLx.detour.strip.filters.tls;
+      for (const [field, key] of [
+        ["detourStripTlsFragment", "fragment"],
+        ["detourStripTlsSpoof", "spoof"],
+        ["detourStripTlsKernel", "kernel"],
+        ["detourStripTlsEngine", "engine"],
+      ]) {
+        if (typeof tls[key] === "boolean") nextLx[field] = String(tls[key]);
+      }
+    }
+    nextLx.detourExceptOutbounds = listStr(parsedLx.detour.except_outbounds);
+  }
+  const sg = parsedLx.sniff_guard;
+  if (sg && typeof sg === "object" && !Array.isArray(sg)) {
+    nextLx.sniffGuardEnabled = true;
+    nextLx.sniffGuardOverride = boolVal(sg.override, false);
+    if (sg.nodes && typeof sg.nodes === "object") {
+      if (typeof sg.nodes.sni_mismatch === "boolean") {
+        nextLx.sniffGuardSniMismatch = String(sg.nodes.sni_mismatch);
+      }
+      if (sg.nodes.outbound_type === false) {
+        nextLx.sniffGuardOutboundTypes = "false";
+      } else if (Array.isArray(sg.nodes.outbound_type)) {
+        nextLx.sniffGuardOutboundTypes = listStr(sg.nodes.outbound_type);
+      }
+    }
+    if (sg.detour_type && typeof sg.detour_type === "object" && !Array.isArray(sg.detour_type)) {
+      nextLx.sniffGuardDetourType = Object.entries(sg.detour_type)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("\n");
+    }
+    if (sg.tls && typeof sg.tls === "object") {
+      nextLx.sniffGuardTlsMethod = sg.tls.method ? String(sg.tls.method) : "";
+      nextLx.sniffGuardTlsDelay = sg.tls.delay ? String(sg.tls.delay) : "";
+      nextLx.sniffGuardTlsPersist = boolVal(sg.tls.persist, false);
+    }
+    if (sg.quic && typeof sg.quic === "object") {
+      nextLx.sniffGuardQuicMethod = sg.quic.method ? String(sg.quic.method) : "";
+      nextLx.sniffGuardQuicDelay = sg.quic.delay ? String(sg.quic.delay) : "";
+      nextLx.sniffGuardQuicPersist = boolVal(sg.quic.persist, false);
+    }
+  }
+  c.lx = nextLx;
+  const rem = unmanagedRemainder(
+    parsedLx,
+    new Set(["wg", "masque", "trusttunnel", "detour", "sniff_guard"]),
+  );
+  if (rem) {
+    c.nativeBase = { ...(c.nativeBase || {}), lx: rem };
+  } else if (c.nativeBase?.lx) {
+    delete c.nativeBase.lx;
+    if (!Object.keys(c.nativeBase).length) delete c.nativeBase;
+  }
+}
 
 function matchesCustomJsonRule(existing, targetObj, serialized) {
   if (existing?.type !== "custom") return false;
@@ -121,6 +256,7 @@ function syncUrltestInterval(raw, fallback) {
 
 export function syncSingbox(section, parsed, c, options) {
   const opts = options || {};
+  const isLx = Boolean(opts.isLx);
   const g = (c.general ??= {});
   const d = (c.dns ??= {});
   const p = (c.panel ??= {});
@@ -157,6 +293,7 @@ export function syncSingbox(section, parsed, c, options) {
       g.ntpDetour = ntp.detour ? tagAlias(String(ntp.detour)) : "";
       g.ntpDomainResolver = preserveDomainResolver(ntp.domain_resolver);
     }
+    if (isLx) syncSingboxLxBlock(parsed.lx, c);
     return;
   }
 
@@ -176,7 +313,11 @@ export function syncSingbox(section, parsed, c, options) {
       const nextServers = dns.servers.map((s) => {
         const matched = serverMatcher.take((x) => x.tag === s.tag);
         const existing = matched?.item;
-        const rem = unmanagedRemainder(s, MANAGED_DNS_SERVER_KEY_SET);
+        const isGroupSrv = isLx && s.type === "group";
+        const rem = unmanagedRemainder(
+          s,
+          isGroupSrv ? MANAGED_LX_DNS_GROUP_KEY_SET : MANAGED_DNS_SERVER_KEY_SET,
+        );
         return serverMatcher.track(
           {
             id: existing?.id || uid(),
@@ -192,6 +333,15 @@ export function syncSingbox(section, parsed, c, options) {
             predefined: s.predefined ? hostsStr(s.predefined) : "",
             hostsPath: s.type === "hosts" && s.path ? listStr(s.path) : "",
             interfaceName: s.interface ? String(s.interface) : "",
+            ...(isGroupSrv
+              ? {
+                  groupServers: Array.isArray(s.servers) ? s.servers.map(String) : [],
+                  groupMode: s.mode ? String(s.mode) : "",
+                  errorTtl: s.error_ttl ? String(s.error_ttl) : "",
+                  winTtl: s.win_ttl ? String(s.win_ttl) : "",
+                  groupHosts: Array.isArray(s.hosts) ? s.hosts.map(String) : [],
+                }
+              : {}),
             ...(s.tag ? { nativeTag: String(s.tag) } : {}),
             nativeType: String(s.type || "udp"),
             ...(rem ? { native: rem } : {}),
@@ -309,9 +459,12 @@ export function syncSingbox(section, parsed, c, options) {
   }
 
   if (section === "inbounds" && Array.isArray(parsed.inbounds)) {
+    const allowedInbounds = isLx
+      ? new Set([...SINGBOX_INBOUND_TYPE_SET, "trusttunnel"])
+      : SINGBOX_INBOUND_TYPE_SET;
     const inboundMatcher = createEntryMatcher(c, "inbounds", c.inbounds || []);
     const nextInbounds = parsed.inbounds.map((inb, idx) => {
-      const serialized = !inb || typeof inb !== "object" || !SINGBOX_INBOUND_TYPE_SET.has(inb.type)
+      const serialized = !inb || typeof inb !== "object" || !allowedInbounds.has(inb.type)
         ? JSON.stringify(inb, null, 2)
         : "";
       const matched = inboundMatcher.take((x) => {
@@ -323,7 +476,7 @@ export function syncSingbox(section, parsed, c, options) {
         return false;
       });
       const existing = matched?.item;
-      if (!inb || typeof inb !== "object" || !SINGBOX_INBOUND_TYPE_SET.has(inb.type)) {
+      if (!inb || typeof inb !== "object" || !allowedInbounds.has(inb.type)) {
         return inboundMatcher.track(
           {
             ...newSingboxInbound("custom", idx + 1),
@@ -335,13 +488,17 @@ export function syncSingbox(section, parsed, c, options) {
           matched,
         );
       }
-      const rem = unmanagedRemainder(inb, MANAGED_INBOUND_KEY_SET);
+      const isTt = isLx && inb.type === "trusttunnel";
+      const rem = unmanagedRemainder(
+        inb,
+        isTt ? MANAGED_LX_INBOUND_KEY_SET : MANAGED_INBOUND_KEY_SET,
+      );
       const item = {
         ...newSingboxInbound(inb.type, idx + 1),
         id: existing?.id || uid(),
         tag: String(inb.tag || inb.type + "-in"),
         enabled: true,
-                ...(rem ? { native: rem, nativeType: inb.type } : {}),
+        ...(rem ? { native: rem, nativeType: inb.type } : {}),
       };
       if (inb.type === "tun") {
         Object.assign(item, {
@@ -361,7 +518,7 @@ export function syncSingbox(section, parsed, c, options) {
       } else {
         const user = Array.isArray(inb.users) && inb.users[0] ? inb.users[0] : null;
         Object.assign(item, {
-          listen: String(inb.listen || "127.0.0.1"),
+          listen: String(inb.listen || (isTt ? "::" : "127.0.0.1")),
           port: intVal(inb.listen_port, item.port),
           username: user?.username || "",
           password: user?.password || "",
@@ -373,6 +530,16 @@ export function syncSingbox(section, parsed, c, options) {
           overrideAddress: inb.override_address ? String(inb.override_address) : "",
           overridePort: intVal(inb.override_port, ""),
           udpMapping: boolVal(inb.udp_mapping, false),
+          ...(isTt
+            ? {
+                quicCongestionControl: inb.quic_congestion_control
+                  ? String(inb.quic_congestion_control)
+                  : "",
+                tlsServerName: inb.tls?.server_name ? String(inb.tls.server_name) : "",
+                tlsCertPath: inb.tls?.certificate_path ? String(inb.tls.certificate_path) : "",
+                tlsKeyPath: inb.tls?.key_path ? String(inb.tls.key_path) : "",
+              }
+            : {}),
         });
       }
       return inboundMatcher.track(item, matched);
@@ -413,11 +580,12 @@ export function syncSingbox(section, parsed, c, options) {
       ...(opts.mode === "template" ? [] : (c.nodes || []).map((n) => n.tag || n.name)),
       ...extraNodeNames,
     ]);
-    const protocolTypes = new Set(
-      SINGBOX_OUTBOUND_TYPES.map(([t]) => t).filter(
+    const protocolTypes = new Set([
+      ...SINGBOX_OUTBOUND_TYPES.map(([t]) => t).filter(
         (t) => !["select", "url-test", "direct", "custom"].includes(t),
       ),
-    );
+      ...(isLx ? ["masque", "trusttunnel", "impair"] : []),
+    ]);
     const managedOutbounds = (Array.isArray(parsed.outbounds) ? parsed.outbounds : []).filter(
       (o) =>
         o &&
@@ -430,7 +598,14 @@ export function syncSingbox(section, parsed, c, options) {
       const existing = matched?.item;
       if (["selector", "urltest"].includes(o.type)) {
         const membersRaw = (o.outbounds || []).map((t) => tagAlias(String(t)));
-        const rem = unmanagedRemainder(o, MANAGED_OUTBOUND_KEY_SET);
+        const isLxUrltest = isLx && o.type === "urltest";
+        const rem = unmanagedRemainder(
+          o,
+          isLxUrltest ? MANAGED_LX_URLTEST_KEY_SET : MANAGED_OUTBOUND_KEY_SET,
+        );
+        const bal = isLxUrltest && o.balancer && typeof o.balancer === "object" ? o.balancer : null;
+        const stickyRaw = Array.isArray(bal?.sticky_hash) ? bal.sticky_hash.map(String) : [];
+        const stickyDisabled = stickyRaw.includes("none");
         return groupMatcher.track({
           id: existing?.id || uid(),
           name: String(o.tag || ""),
@@ -443,10 +618,40 @@ export function syncSingbox(section, parsed, c, options) {
           url: o.url ? String(o.url) : existing?.url || "https://www.gstatic.com/generate_204",
           interval: syncUrltestInterval(o.interval, existing?.interval || 300),
           defaultMember: o.default ? tagAlias(String(o.default)) : "",
-          tolerance: intVal(o.tolerance, ""),
+          tolerance: o.tolerance === false ? "" : intVal(o.tolerance, ""),
+          ...(isLxUrltest
+            ? {
+                urltestMode: o.mode ? String(o.mode) : "",
+                toleranceHold: o.tolerance === false,
+                balancerPool: bal?.pool !== undefined ? intVal(bal.pool, "") : "",
+                balancerPoolTolerance:
+                  bal?.pool_tolerance !== undefined ? intVal(bal.pool_tolerance, "") : "",
+                balancerStickyDisabled: stickyDisabled,
+                balancerStickyHash: stickyDisabled ? [] : stickyRaw,
+              }
+            : {}),
           idleTimeout: o.idle_timeout ? String(o.idle_timeout) : "",
           interruptExistConnections: boolVal(o.interrupt_exist_connections, false),
-                    ...(rem ? { nativeObject: rem, nativeType: o.type } : {}),
+          ...(rem ? { nativeObject: rem, nativeType: o.type } : {}),
+          nativeTag: o.tag,
+        }, matched);
+      }
+      if (isLx && o.type === "chain") {
+        const rem = unmanagedRemainder(o, MANAGED_LX_CHAIN_KEY_SET);
+        return groupMatcher.track({
+          id: existing?.id || uid(),
+          name: String(o.tag || ""),
+          type: "chain",
+          includeSubscriptions: [],
+          filter: "",
+          excludeFilter: "",
+          members: (o.outbounds || []).map((t) => tagAlias(String(t))),
+          interruptExistConnections: boolVal(o.interrupt_exist_connections, false),
+          rewrite:
+            o.rewrite && typeof o.rewrite === "object"
+              ? JSON.stringify(o.rewrite, null, 2)
+              : "",
+          ...(rem ? { nativeObject: rem, nativeType: "chain" } : {}),
           nativeTag: o.tag,
         }, matched);
       }
@@ -466,16 +671,34 @@ export function syncSingbox(section, parsed, c, options) {
         }, matched);
       }
       if (protocolTypes.has(o.type)) {
+        const hasVisualXhttp =
+          isLx &&
+          ["vless", "vmess", "trojan"].includes(o.type) &&
+          o.transport?.type === "xhttp";
         const excludeKeys =
           o.type === "ssh"
             ? new Set([...SINGBOX_PROTOCOL_KEY_SET, "user"])
             : o.type === "hysteria2"
               ? new Set([...SINGBOX_PROTOCOL_KEY_SET, ...SINGBOX_HYSTERIA2_OUTBOUND_KEYS])
-              : SINGBOX_PROTOCOL_KEY_SET;
+              : isLx && o.type === "masque"
+                ? new Set([...SINGBOX_PROTOCOL_KEY_SET, ...SINGBOX_LX_MASQUE_KEYS])
+                : isLx && o.type === "trusttunnel"
+                  ? new Set([...SINGBOX_PROTOCOL_KEY_SET, ...SINGBOX_LX_TRUSTTUNNEL_KEYS])
+                  : isLx && o.type === "impair"
+                    ? new Set([...SINGBOX_PROTOCOL_KEY_SET, ...SINGBOX_LX_IMPAIR_KEYS])
+                    : isLx && o.type === "vless"
+                      ? new Set([
+                          ...SINGBOX_PROTOCOL_KEY_SET,
+                          "encryption",
+                          ...(hasVisualXhttp ? ["transport"] : []),
+                        ])
+                      : hasVisualXhttp
+                        ? new Set([...SINGBOX_PROTOCOL_KEY_SET, "transport"])
+                        : SINGBOX_PROTOCOL_KEY_SET;
         const rest = Object.fromEntries(
           Object.entries(o).filter(([k]) => !excludeKeys.has(k)),
         );
-        let hyFields = {};
+        let extraProtoFields = {};
         if (o.type === "hysteria2") {
           const obfsObj = o.obfs && typeof o.obfs === "object" && !Array.isArray(o.obfs) ? o.obfs : null;
           const obfsRest = obfsObj
@@ -508,7 +731,7 @@ export function syncSingbox(section, parsed, c, options) {
             }
             if (Object.keys(tlsRest).length) rest.tls = tlsRest;
           }
-          hyFields = {
+          extraProtoFields = {
             serverPorts: Array.isArray(o.server_ports) ? o.server_ports.join("\n") : "",
             hopInterval: o.hop_interval ? String(o.hop_interval) : "",
             hopIntervalMax: o.hop_interval_max ? String(o.hop_interval_max) : "",
@@ -522,6 +745,108 @@ export function syncSingbox(section, parsed, c, options) {
             tlsInsecure,
             tlsAlpn,
           };
+        } else if (isLx && o.type === "masque") {
+          const tlsObj = o.tls && typeof o.tls === "object" && !Array.isArray(o.tls) ? o.tls : null;
+          if (tlsObj) {
+            const tlsRest = {};
+            for (const [k, v] of Object.entries(tlsObj)) {
+              if (
+                !["server_name", "disable_sni", "insecure", "fragment", "record_fragment", "fragment_fallback_delay"].includes(k)
+              ) {
+                tlsRest[k] = v;
+              }
+            }
+            if (Object.keys(tlsRest).length) rest.tls = tlsRest;
+          }
+          extraProtoFields = {
+            profile: o.profile ? String(o.profile) : "",
+            vhttp: o.vhttp ? String(o.vhttp) : "",
+            uri: o.uri ? String(o.uri) : "",
+            privateKey: o.private_key ? String(o.private_key) : "",
+            publicKey: o.public_key ? String(o.public_key) : "",
+            ip: o.ip ? String(o.ip) : "",
+            ipv6: o.ipv6 ? String(o.ipv6) : "",
+            mtu: intVal(o.mtu, ""),
+            idleTimeout: o.idle_timeout ? String(o.idle_timeout) : "",
+            keepAlivePeriod: o.keep_alive_period ? String(o.keep_alive_period) : "",
+            networkList: listStr(o.network_list),
+            tlsServerName: tlsObj?.server_name ? String(tlsObj.server_name) : "",
+            tlsDisableSni: boolVal(tlsObj?.disable_sni, false),
+            tlsInsecure: boolVal(tlsObj?.insecure, false),
+            tlsFragment: boolVal(tlsObj?.fragment, false),
+            tlsRecordFragment: boolVal(tlsObj?.record_fragment, false),
+            tlsFragmentFallbackDelay: tlsObj?.fragment_fallback_delay
+              ? String(tlsObj.fragment_fallback_delay)
+              : "",
+          };
+        } else if (isLx && o.type === "trusttunnel") {
+          const tlsObj = o.tls && typeof o.tls === "object" && !Array.isArray(o.tls) ? o.tls : null;
+          if (tlsObj) {
+            const tlsRest = {};
+            for (const [k, v] of Object.entries(tlsObj)) {
+              if (!["enabled", "server_name", "insecure", "alpn", "utls", "fragment", "record_fragment"].includes(k)) {
+                tlsRest[k] = v;
+              }
+            }
+            if (Object.keys(tlsRest).length) rest.tls = tlsRest;
+          }
+          extraProtoFields = {
+            quic: boolVal(o.quic, false),
+            quicCongestionControl: o.quic_congestion_control ? String(o.quic_congestion_control) : "",
+            healthCheck: boolVal(o.health_check, false),
+            idleTimeout: o.idle_timeout ? String(o.idle_timeout) : "",
+            tlsEnabled: tlsObj?.enabled !== false,
+            tlsServerName: tlsObj?.server_name ? String(tlsObj.server_name) : "",
+            tlsInsecure: boolVal(tlsObj?.insecure, false),
+            tlsAlpn: listStr(tlsObj?.alpn),
+            tlsUtlsFingerprint: tlsObj?.utls?.fingerprint ? String(tlsObj.utls.fingerprint) : "",
+            tlsFragment: boolVal(tlsObj?.fragment, false),
+            tlsRecordFragment: boolVal(tlsObj?.record_fragment, false),
+          };
+        } else if (isLx && o.type === "impair") {
+          const lp = o.link_params && typeof o.link_params === "object" ? o.link_params : null;
+          if (lp) {
+            const lpRest = {};
+            for (const [k, v] of Object.entries(lp)) {
+              if (!["profile", "rate", "queue", "delay", "jitter", "loss", "loss_burst"].includes(k)) {
+                lpRest[k] = v;
+              }
+            }
+            if (Object.keys(lpRest).length) rest.link_params = lpRest;
+          }
+          extraProtoFields = {
+            impairProfile: lp?.profile ? String(lp.profile) : "",
+            impairRate: lp?.rate ? String(lp.rate) : "",
+            impairQueue: lp?.queue ? String(lp.queue) : "",
+            impairDelay: lp?.delay ? String(lp.delay) : "",
+            impairJitter: lp?.jitter ? String(lp.jitter) : "",
+            impairLoss: lp?.loss !== undefined ? String(lp.loss) : "",
+            impairLossBurst: lp?.loss_burst !== undefined ? String(lp.loss_burst) : "",
+            impairSeed: o.seed !== undefined ? intVal(o.seed, "") : "",
+            impairStart: o.start ? String(o.start) : "",
+          };
+        } else if (isLx && (o.type === "vless" || hasVisualXhttp)) {
+          if (o.type === "vless") {
+            extraProtoFields.encryption = o.encryption ? String(o.encryption) : "";
+          }
+          if (hasVisualXhttp) {
+            const tr = o.transport;
+            const trRest = {};
+            for (const [k, v] of Object.entries(tr)) {
+              if (!["type", "mode", "host", "path", "x_padding_bytes", "no_grpc_header"].includes(k)) {
+                trRest[k] = v;
+              }
+            }
+            if (Object.keys(trRest).length) rest.transport = trRest;
+            Object.assign(extraProtoFields, {
+              transportType: "xhttp",
+              xhttpMode: tr.mode ? String(tr.mode) : "",
+              xhttpHost: tr.host ? String(tr.host) : "",
+              xhttpPath: tr.path ? String(tr.path) : "",
+              xhttpPaddingBytes: tr.x_padding_bytes !== undefined ? String(tr.x_padding_bytes) : "",
+              xhttpNoGrpcHeader: boolVal(tr.no_grpc_header, false),
+            });
+          }
         }
         const serverless = SINGBOX_SERVERLESS_OUTBOUND_TYPES.has(o.type);
         return groupMatcher.track({
@@ -546,7 +871,7 @@ export function syncSingbox(section, parsed, c, options) {
           uuid: o.uuid ? String(o.uuid) : "",
           method: o.method ? String(o.method) : "",
           network: o.network ? String(o.network) : "",
-          ...hyFields,
+          ...extraProtoFields,
           ...extractSingboxDialerFields(o, tagAlias, { basicOnly: true }),
           values: Object.keys(rest).length ? JSON.stringify(rest, null, 2) : "",
           nativeTag: o.tag,
@@ -572,6 +897,84 @@ export function syncSingbox(section, parsed, c, options) {
       .map((ep) => {
         const matched = groupMatcher.take((x) => x.name === ep.tag || x.nativeTag === ep.tag);
         const existing = matched?.item;
+        if (isLx && ep.type === "wireguard") {
+          const singlePeer =
+            Array.isArray(ep.peers) && ep.peers.length === 1 ? ep.peers[0] : null;
+          const rest = Object.fromEntries(
+            Object.entries(ep).filter(([k]) => !MANAGED_LX_WIREGUARD_KEY_SET.has(k)),
+          );
+          if (Array.isArray(ep.peers) && ep.peers.length > 1) {
+            rest.peers = ep.peers;
+          } else if (singlePeer) {
+            const peerRest = {};
+            for (const [k, v] of Object.entries(singlePeer)) {
+              if (!["address", "port", "public_key", "pre_shared_key", "allowed_ips", "persistent_keepalive_interval"].includes(k)) {
+                peerRest[k] = v;
+              }
+            }
+            if (Object.keys(peerRest).length) rest.peers = [peerRest];
+          }
+          return groupMatcher.track(
+            {
+              id: existing?.id || uid(),
+              name: String(ep.tag || "wireguard"),
+              type: "wireguard",
+              includeSubscriptions: [],
+              filter: "",
+              excludeFilter: "",
+              members: [],
+              wgSystem: boolVal(ep.system, false),
+              mtu: intVal(ep.mtu, ""),
+              address: listStr(ep.address),
+              privateKey: ep.private_key ? String(ep.private_key) : "",
+              server: singlePeer?.address ? String(singlePeer.address) : "",
+              serverPort: singlePeer?.port ?? "",
+              publicKey: singlePeer?.public_key ? String(singlePeer.public_key) : "",
+              preSharedKey: singlePeer?.pre_shared_key ? String(singlePeer.pre_shared_key) : "",
+              allowedIps: listStr(singlePeer?.allowed_ips),
+              persistentKeepalive:
+                singlePeer?.persistent_keepalive_interval !== undefined
+                  ? String(singlePeer.persistent_keepalive_interval)
+                  : "",
+              jc: intVal(ep.jc, ""),
+              jmin: intVal(ep.jmin, ""),
+              jmax: intVal(ep.jmax, ""),
+              s1: intVal(ep.s1, ""),
+              s2: intVal(ep.s2, ""),
+              s3: intVal(ep.s3, ""),
+              s4: intVal(ep.s4, ""),
+              h1: ep.h1 !== undefined ? String(ep.h1) : "",
+              h2: ep.h2 !== undefined ? String(ep.h2) : "",
+              h3: ep.h3 !== undefined ? String(ep.h3) : "",
+              h4: ep.h4 !== undefined ? String(ep.h4) : "",
+              i1: ep.i1 ? String(ep.i1) : "",
+              i2: ep.i2 ? String(ep.i2) : "",
+              i3: ep.i3 ? String(ep.i3) : "",
+              i4: ep.i4 ? String(ep.i4) : "",
+              i5: ep.i5 ? String(ep.i5) : "",
+              awgId: ep.id ? String(ep.id) : "",
+              awgIp: ep.ip ? String(ep.ip) : "",
+              awgIb: ep.ib ? String(ep.ib) : "",
+              headerProtectionKey: ep.header_protection_key ? String(ep.header_protection_key) : "",
+              contentPaddingAddition:
+                ep.content_padding_addition !== undefined ? String(ep.content_padding_addition) : "",
+              rekeyAfterTime: ep.rekey_after_time !== undefined ? String(ep.rekey_after_time) : "",
+              rekeyTimeout: ep.rekey_timeout !== undefined ? String(ep.rekey_timeout) : "",
+              rejectAfterTime:
+                ep.reject_after_time !== undefined ? String(ep.reject_after_time) : "",
+              keepaliveTimeout:
+                ep.keepalive_timeout !== undefined ? String(ep.keepalive_timeout) : "",
+              maxHandshakeAttempts:
+                ep.max_handshake_attempts !== undefined ? String(ep.max_handshake_attempts) : "",
+              randomTrailers: boolVal(ep.random_trailers, false),
+              disableCookies: boolVal(ep.disable_cookies, false),
+              ...extractSingboxDialerFields(ep, tagAlias, { basicOnly: true }),
+              values: Object.keys(rest).length ? JSON.stringify(rest, null, 2) : "",
+              nativeTag: ep.tag,
+            },
+            matched,
+          );
+        }
         return groupMatcher.track(
           {
             id: existing?.id || uid(),

@@ -5,6 +5,7 @@ import { useI18n } from "@/composables/use-i18n.js";
 import {
   CLIENTS,
   clashListenerTypes,
+  isSingboxClient,
   ruleTypeLabel,
   ruleTypesFor,
   singboxInboundTypes,
@@ -28,8 +29,8 @@ const meta = computed(() => {
   if (props.target === "rule") {
     const client = store.state.project.client;
     const ruleOptions =
-      client === "singbox"
-        ? [...ruleTypesFor(client, loc), ["all", ruleTypeLabel("all", "singbox", loc)]]
+      isSingboxClient(client)
+        ? [...ruleTypesFor(client, loc), ["all", ruleTypeLabel("all", client, loc)]]
         : ruleTypesFor(client, loc);
     return {
       title: t("添加分流规则", "Add Routing Rule"),
@@ -44,13 +45,14 @@ const meta = computed(() => {
     };
   }
   if (props.target === "singbox-inbound") {
+    const client = store.state.project.client;
     return {
       title: t("添加 sing-box 入站", "Add sing-box Inbound"),
       fieldLabel: t("入站类型", "Inbound Type"),
       submitLabel: t("添加入站", "Add Inbound"),
       defaultVal: "mixed",
       options: [
-        ...singboxInboundTypes(loc),
+        ...singboxInboundTypes(loc, client),
         ["custom", t("自定义 JSON 入站", "Custom JSON Inbound")],
         ["import", t("导入片段…", "Import Snippet…")],
       ],

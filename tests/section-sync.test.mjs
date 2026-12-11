@@ -664,3 +664,167 @@ test("preserveDisabled handles disabled+omitWhenEmpty groups without polluting m
     false,
   );
 });
+
+test("sing-box-lx section-sync round-trips lx general, DNS group, trusttunnel inbound, and LX outbounds/AWG endpoints losslessly", () => {
+  const cfg = createPreset("singbox-lx", "simple");
+  cfg.lx = {
+    ...cfg.lx,
+    detourMode: "custom",
+    detourMtuAlign: "clamp",
+    detourExceptOutbounds: "🟢 DIRECT",
+    sniffGuardEnabled: true,
+    sniffGuardSniMismatch: "true",
+    sniffGuardOutboundTypes: "vless\nhysteria2",
+    sniffGuardDetourType: "wireguard=clean",
+    sniffGuardTlsMethod: "fragment",
+    sniffGuardTlsDelay: "15ms",
+    masqueIdleTimeout: "4m",
+    trusttunnelIdleTimeout: "8m",
+    wgConnectedSocket: true,
+    wgReadDatagramCount: 16,
+    wgSendByMtu: false,
+  };
+  const dnsTags = cfg.dns.servers.filter((s) => s.type !== "fakeip").slice(0, 2).map((s) => s.tag);
+  cfg.dns.servers.push({
+    id: "lx-dns-g",
+    tag: "dns-race",
+    type: "group",
+    groupServers: dnsTags,
+    groupMode: "race",
+    errorTtl: "20s",
+    winTtl: "3m",
+  });
+  cfg.inbounds.push({
+    ...newSingboxInbound("trusttunnel", 1),
+    tag: "tt-in",
+    listen: "::",
+    port: 443,
+    username: "u1",
+    password: "p1",
+    quicCongestionControl: "bbr",
+    tlsServerName: "tt.example.com",
+    tlsCertPath: "/cert.pem",
+    tlsKeyPath: "/key.pem",
+  });
+  cfg.groups.push(
+    {
+      id: "lx-vl",
+      name: "VL-XHTTP",
+      type: "vless",
+      server: "vl.example.com",
+      serverPort: 443,
+      uuid: "22222222-2222-2222-2222-222222222222",
+      encryption: "mlkem768x25519plus.native.0rtt.pub",
+      transportType: "xhttp",
+      xhttpMode: "stream-up",
+      xhttpHost: "host.example.com",
+      xhttpPath: "/up",
+      xhttpPaddingBytes: "50-150",
+      xhttpNoGrpcHeader: true,
+    },
+    {
+      id: "lx-msq",
+      name: "MASQUE-1",
+      type: "masque",
+      profile: "cloudflare",
+      server: "162.159.192.1",
+      serverPort: 443,
+      privateKey: "m-priv",
+      publicKey: "m-pub",
+      ip: "172.16.0.2",
+      mtu: 1280,
+      idleTimeout: "3m",
+      tlsServerName: "consumer-masque.cloudflareclient.com",
+    },
+    {
+      id: "lx-tt",
+      name: "TT-1",
+      type: "trusttunnel",
+      server: "tt.example.com",
+      serverPort: 443,
+      username: "u2",
+      password: "p2",
+      quic: true,
+      quicCongestionControl: "bbr",
+      healthCheck: true,
+      tlsEnabled: true,
+      tlsServerName: "tt.example.com",
+    },
+    {
+      id: "lx-awg",
+      name: "AWG-1",
+      type: "wireguard",
+      server: "198.51.100.20",
+      serverPort: 51820,
+      mtu: 1280,
+      address: "10.0.0.2/32",
+      privateKey: "wg-priv",
+      publicKey: "wg-pub",
+      preSharedKey: "wg-psk",
+      allowedIps: "0.0.0.0/0",
+      jc: 5,
+      jmin: 30,
+      jmax: 60,
+      s1: 14,
+      s2: 18,
+      s3: 14,
+      s4: 18,
+      h1: "100-200",
+      i1: "<r 12>",
+      headerProtectionKey: "hp-key",
+    },
+    {
+      id: "lx-imp",
+      name: "Impair-1",
+      type: "impair",
+      impairProfile: "custom",
+      impairDelay: "50ms",
+      impairLoss: "0.05",
+      impairSeed: 7,
+    },
+    {
+      id: "lx-ch",
+      name: "Chain-1",
+      type: "chain",
+      members: ["MASQUE-1", "VL-XHTTP"],
+      rewrite: '{"tls":{"server_name":"chain.example"}}',
+    },
+    {
+      id: "lx-bal",
+      name: "Bal-1",
+      type: "url-test",
+      urltestMode: "balancer",
+      members: ["VL-XHTTP", "TT-1", "AWG-1"],
+      balancerPool: 2,
+      balancerPoolTolerance: 25,
+      balancerStickyDisabled: true,
+    },
+    {
+      id: "lx-hold",
+      name: "Hold-1",
+      type: "url-test",
+      members: ["VL-XHTTP", "TT-1"],
+      toleranceHold: true,
+    },
+  );
+
+  const compiled = compile(cfg, "singbox-lx", { mode: "template" });
+  assert.deepEqual(compiled.errors, []);
+
+  let cur = structuredClone(cfg);
+  for (const section of ["general", "dns", "inbounds", "groups"]) {
+    const ext = extractConfigSection(compiled, "singbox-lx", section);
+    const synced = syncSectionToConfig("singbox-lx", section, ext.text, cur, [], { mode: "template" });
+    assert.deepEqual(synced.errors, [], section);
+    assert.equal(synced.exactMatch, true, section);
+    cur = synced.config;
+  }
+
+  const recompiled = compile(cur, "singbox-lx", { mode: "template" });
+  assert.deepEqual(recompiled.errors, []);
+  assert.deepEqual(recompiled.config.lx, compiled.config.lx);
+  assert.deepEqual(recompiled.config.dns.servers, compiled.config.dns.servers);
+  assert.deepEqual(recompiled.config.inbounds, compiled.config.inbounds);
+  assert.deepEqual(recompiled.config.endpoints, compiled.config.endpoints);
+  assert.deepEqual(recompiled.config.outbounds, compiled.config.outbounds);
+});

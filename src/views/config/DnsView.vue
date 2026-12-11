@@ -1,25 +1,21 @@
 <script setup>
-import { defineAsyncComponent } from "vue";
+import { computed } from "vue";
 import { useSubGraft } from "@/stores";
+import { getConfigSubViewComponent } from "@/utils/preload.js";
 import SectionHeader from "@/components/subgraft/SectionHeader.vue";
 import NativeExtensionsPanel from "@/components/subgraft/NativeExtensionsPanel.vue";
 
-const SingboxDns = defineAsyncComponent(() => import("./dns/SingboxDns.vue"));
-const ClashDns = defineAsyncComponent(() => import("./dns/ClashDns.vue"));
-const XrayDns = defineAsyncComponent(() => import("./dns/XrayDns.vue"));
-const IosDns = defineAsyncComponent(() => import("./dns/IosDns.vue"));
-
 const store = useSubGraft();
+const activeDns = computed(() =>
+  getConfigSubViewComponent("dns", store.state.project.client),
+);
 </script>
 
 <template>
   <div class="space-y-4">
     <SectionHeader title="DNS" />
 
-    <SingboxDns v-if="store.state.project.client === 'singbox'" />
-    <ClashDns v-else-if="store.state.project.client === 'clash'" />
-    <XrayDns v-else-if="store.state.project.client === 'xray'" />
-    <IosDns v-else />
+    <component :is="activeDns" v-if="activeDns" />
 
     <NativeExtensionsPanel section-key="dns" title="DNS" />
   </div>

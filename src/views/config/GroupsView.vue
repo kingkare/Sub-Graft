@@ -1,14 +1,14 @@
 <script setup>
-import { defineAsyncComponent } from "vue";
+import { computed } from "vue";
 import { useSubGraft } from "@/stores";
-
-const XrayOutboundsView = defineAsyncComponent(() => import("./groups/XrayOutboundsView.vue"));
-const PolicyGroupsView = defineAsyncComponent(() => import("./groups/PolicyGroupsView.vue"));
+import { getConfigSubViewComponent } from "@/utils/preload.js";
 
 const store = useSubGraft();
+const activeGroups = computed(() =>
+  getConfigSubViewComponent("groups", store.state.project.client),
+);
 </script>
 
 <template>
-  <XrayOutboundsView v-if="store.state.project.client === 'xray'" />
-  <PolicyGroupsView v-else />
+  <component :is="activeGroups" v-if="activeGroups" />
 </template>

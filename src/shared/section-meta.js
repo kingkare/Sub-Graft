@@ -13,6 +13,13 @@ const objectSections = {
     inbounds: "inbounds",
     panel: "experimental",
   },
+  "singbox-lx": {
+    dns: "dns",
+    rules: "route",
+    groups: "outbounds endpoints",
+    inbounds: "inbounds",
+    panel: "experimental",
+  },
   xray: {
     dns: "dns fakedns",
     rules: "routing",
@@ -34,6 +41,10 @@ const generalSections = {
     "$schema", "log", "ntp", "certificate", "certificate_providers",
     "http_clients", "network_namespaces", "services", "experimental",
   ],
+  "singbox-lx": [
+    "$schema", "log", "ntp", "certificate", "certificate_providers",
+    "http_clients", "network_namespaces", "services", "experimental", "lx",
+  ],
   xray: ["log", "policy", "observatory", "burstObservatory", "geodata", "version", "env"],
   loon: ["General"],
   quantumultx: ["general"],
@@ -42,6 +53,12 @@ const generalSections = {
 
 export const sharedSectionSubkeys = {
   singbox: {
+    experimental: {
+      general: ["cache_file"],
+      panel: ["clash_api", "v2ray_api", "debug"],
+    },
+  },
+  "singbox-lx": {
     experimental: {
       general: ["cache_file"],
       panel: ["clash_api", "v2ray_api", "debug"],

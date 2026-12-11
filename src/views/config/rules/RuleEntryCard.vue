@@ -7,11 +7,12 @@ import {
   rejectMethodOptions as getRejectMethodOptions,
 } from "@/utils/singbox-options.js";
 import {
-  SINGBOX_SNIFF_PROTOCOLS,
+  isSingboxClient,
   lines,
   ruleTypeLabel,
   ruleTypesFor,
   singboxRouteActions,
+  singboxSniffProtocols,
 } from "@/shared/model.js";
 import UiEntryCard from "@/components/ui/UiEntryCard.vue";
 import UiSwitch from "@/components/ui/UiSwitch.vue";
@@ -33,6 +34,8 @@ const props = defineProps({
 const store = useSubGraft();
 const { t, locale } = useI18n();
 const client = computed(() => store.state.project.client);
+const isSingbox = computed(() => isSingboxClient(client.value));
+const sniffProtocols = computed(() => singboxSniffProtocols(client.value));
 const c = computed(() => store.cfg.value);
 const types = computed(() => ruleTypesFor(client.value, locale.value));
 const routeActionOptions = computed(() => singboxRouteActions(locale.value));
@@ -52,8 +55,8 @@ const networkStrategyOptions = computed(() => getNetworkStrategyOptions(t));
 const typeOptions = computed(() => {
   const rule = props.entry.item;
   const base =
-    client.value === "singbox"
-      ? [...types.value, ["all", ruleTypeLabel("all", "singbox", locale.value)]]
+    isSingbox.value
+      ? [...types.value, ["all", ruleTypeLabel("all", client.value, locale.value)]]
       : types.value;
   return base.some(([type]) => type === rule.type)
     ? base
@@ -146,7 +149,7 @@ function updateNativeRuleJson(rule, text) {
     </template>
 
     <!-- sing-box: type + action + action-specific controls -->
-    <template v-if="client === 'singbox'">
+    <template v-if="isSingbox">
       <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
         <UiField
           :label="t('匹配类型', 'Match Type')"
@@ -199,7 +202,7 @@ function updateNativeRuleJson(rule, text) {
             </div>
             <UiMultiSelect
               :model-value="lines(entry.item.sniffer)"
-              :options="SINGBOX_SNIFF_PROTOCOLS"
+              :options="sniffProtocols"
               :placeholder="t('留空嗅探全部协议', 'Sniff all protocols if empty')"
               :aria-label="t('嗅探协议', 'Sniff protocols')"
               @update:model-value="entry.item.sniffer = ($event || []).join('\n'); store.save({ markCustom: true })"
@@ -367,9 +370,9 @@ function updateNativeRuleJson(rule, text) {
 
     <UiField
       v-else
-      :label="client === 'singbox' && entry.item.type === 'clash_mode' ? t('客户端模式 · clash_mode', 'Client Mode') : t('匹配值（每行一个）', 'Match Values (one per line)')"
+      :label="isSingbox && entry.item.type === 'clash_mode' ? t('客户端模式 · clash_mode', 'Client Mode') : t('匹配值（每行一个）', 'Match Values (one per line)')"
       :model-value="entry.item.values"
-      :area="client !== 'singbox' || entry.item.type !== 'clash_mode'"
+      :area="!isSingbox || entry.item.type !== 'clash_mode'"
       auto-grow
       mono
       :rows="2"

@@ -1,9 +1,15 @@
 <script setup>
 import { computed, onActivated, ref } from "vue";
 import { useSubGraft } from "@/stores";
-import { backendDisplayName, CLIENTS, templateDisplayName } from "@/shared/model.js";
+import {
+  UI_CLIENTS,
+  backendDisplayName,
+  templateDisplayName,
+  uiClientId,
+} from "@/shared/model.js";
 import { useI18n } from "@/composables/use-i18n.js";
 import { hasBuiltinBackend } from "@/utils/api.js";
+import { preloadAppRoute, preloadModal, resolveUiClientTarget } from "@/utils/preload.js";
 import { useSlidingIndicator } from "@/composables/use-sliding-indicator.js";
 import UiButton from "@/components/ui/UiButton.vue";
 import UiIcon from "@/components/ui/UiIcon.vue";
@@ -11,7 +17,7 @@ import UiDropdown from "@/components/ui/UiDropdown.vue";
 import ClientLogo from "@/components/ui/ClientLogo.vue";
 import TemplateMenu from "@/components/subgraft/TemplateMenu.vue";
 
-const CLIENT_ENTRIES = Object.entries(CLIENTS);
+const CLIENT_ENTRIES = Object.entries(UI_CLIENTS);
 
 const store = useSubGraft();
 const { t, locale, isEn } = useI18n();
@@ -24,11 +30,12 @@ function setClientBtnRef(id, el) {
 }
 
 const client = computed(() => store.state.project.client);
+const activeUiClient = computed(() => uiClientId(client.value));
 
 const clientIndicator = useSlidingIndicator(
   clientGridRef,
-  () => clientBtnRefs.get(client.value) || null,
-  () => [client.value],
+  () => clientBtnRefs.get(activeUiClient.value) || null,
+  () => [activeUiClient.value],
 );
 
 onActivated(() => {
@@ -62,6 +69,25 @@ function newFromTemplate(close) {
   close();
   store.openModal("template-picker", t("选择一个模板作为起点", "Choose a Starting Template"));
 }
+
+function prefetchClient(uiId) {
+  const target = resolveUiClientTarget(uiId, store.state.lastSingboxVariant);
+  if (!target) return;
+  void store.prefetchPreset(target, "simple", { onlyIfUnhydrated: true });
+  void preloadAppRoute("config", "general", target).catch(() => {});
+}
+
+function prefetchEditConfig() {
+  void preloadAppRoute("config", "general", store.state.project.client).catch(() => {});
+}
+
+function prefetchSettings() {
+  void preloadAppRoute("settings").catch(() => {});
+}
+
+function prefetchModalKind(kind) {
+  void preloadModal(kind).catch(() => {});
+}
 </script>
 
 <template>
@@ -92,14 +118,16 @@ function newFromTemplate(close) {
         :key="id"
         :ref="(el) => setClientBtnRef(id, el)"
         type="button"
-        :aria-pressed="client === id"
+        :aria-pressed="activeUiClient === id"
         :class="[
           'relative inline-flex h-13 min-w-0 items-center justify-start rounded-lg border px-3 py-2 text-left text-sm transition-[background-color,border-color,color,transform] duration-150 ease-subgraft active:scale-[0.985] max-[420px]:h-12 max-[420px]:px-2.5',
-          client === id
+          activeUiClient === id
             ? 'border-transparent bg-transparent font-semibold text-accent-ink'
             : 'border-line/70 bg-surface font-medium text-ink shadow-card hover:border-line-control hover:bg-hover/40 dark:border-white/[0.06]',
         ]"
-        @click="store.switchClient(id)"
+        @pointerenter="prefetchClient(id)"
+        @focusin="prefetchClient(id)"
+        @click="store.switchUiClient(id)"
       >
         <span class="relative z-20 flex min-w-0 items-center gap-2.5 max-[420px]:gap-2">
           <ClientLogo
@@ -107,10 +135,10 @@ function newFromTemplate(close) {
             size="lg"
             :class="[
               'transition-transform duration-200 ease-subgraft',
-              client === id ? 'scale-105' : '',
+              activeUiClient === id ? 'scale-105' : '',
             ]"
           />
-          <span class="truncate">{{ option.name }}</span>
+          <span class="truncate">{{ id === 'singbox' && client === 'singbox-lx' ? 'sing-box-lx' : option.name }}</span>
         </span>
       </button>
     </div>
@@ -187,6 +215,8 @@ function newFromTemplate(close) {
               type="button"
               role="menuitem"
               class="subgraft-menu-item justify-start"
+              @pointerenter="prefetchModalKind('backend')"
+              @focusin="prefetchModalKind('backend')"
               @click="close(); store.openModal('backend', t('添加自定义后端', 'Add Custom Backend'), { index: -1 })"
             >
               {{ t("添加后端", "Add Backend") }}
@@ -195,6 +225,8 @@ function newFromTemplate(close) {
               type="button"
               role="menuitem"
               class="subgraft-menu-item justify-start"
+              @pointerenter="prefetchSettings"
+              @focusin="prefetchSettings"
               @click="close(); store.navigate('settings')"
             >
               {{ t("管理后端", "Manage Backends") }}
@@ -258,6 +290,8 @@ function newFromTemplate(close) {
                   type="button"
                   role="menuitem"
                   class="subgraft-menu-item justify-start"
+                  @pointerenter="prefetchModalKind('template-picker')"
+                  @focusin="prefetchModalKind('template-picker')"
                   @click="newFromTemplate(close)"
                 >
                   {{ t("基于模板新建", "New from Template") }}
@@ -266,6 +300,8 @@ function newFromTemplate(close) {
                   type="button"
                   role="menuitem"
                   class="subgraft-menu-item justify-start"
+                  @pointerenter="prefetchSettings"
+                  @focusin="prefetchSettings"
                   @click="close(); store.navigate('settings')"
                 >
                   {{ t("管理模板", "Manage Templates") }}
@@ -280,6 +316,9 @@ function newFromTemplate(close) {
       <UiButton
         variant="soft-primary"
         class="h-9.5 shrink-0 rounded-lg px-4 text-sm font-semibold max-md:col-span-full"
+        @pointerenter="prefetchEditConfig"
+        @focusin="prefetchEditConfig"
+        @pointerdown="prefetchEditConfig"
         @click="store.navigate('config', 'general')"
       >
         <UiIcon name="edit" :size="14" />

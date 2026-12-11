@@ -1,15 +1,19 @@
+import { markRaw, toRaw } from "vue";
 import { resolveLocale, tx } from "../../shared/i18n.js";
 import { isObjectConfig } from "../../shared/section-meta.js";
 import {
   SINGBOX_GROUP_TYPES,
   SUBSCRIPTION_ALL_ID,
+  SUBSCRIPTION_MANUAL_ID,
   clone,
   defaultClient,
   entryStateKey,
+  isSingboxClient,
   newClashListener,
   newRule,
   newSingboxInbound,
   newXrayExtraInbound,
+  nodeSubscriptionIds,
   reorder,
   supportsOptionalSubscriptionNodes,
   supportsRemoteSubscriptions,
@@ -17,7 +21,9 @@ import {
 } from "../../shared/model.js";
 import { newConfigFragment } from "../../utils/format-label.js";
 import { setPath, uniqueLabel } from "../../utils/object-path.js";
+import { newXrayProxyNode } from "../../utils/xray-node.js";
 import { saveNavState } from "./state.js";
+import { subscriptionNodes } from "./subscriptions.js";
 
 export function createConfigMutations({
   state,
@@ -29,11 +35,95 @@ export function createConfigMutations({
   toast,
   openRulePicker,
   syncSubscriptionNodes,
+  clearClientManualText,
+  rememberSubCache,
 }) {
   const currentLocale = () => locale?.value ?? resolveLocale(state?.project?.preferences?.locale);
   const tr = (zh, en) => (t ? t(zh, en) : tx(zh, en, currentLocale()));
   const entryKey = (kind, id) => state.project.client + ":" + kind + ":" + id;
   const collapseCleanupTimers = new Set();
+  const nodeUiKeys = new WeakMap();
+  let nextNodeUiSeq = 1;
+
+  function nodeUiKey(node) {
+    const raw = toRaw(node);
+    if (!raw || typeof raw !== "object") return String(node);
+    let id = nodeUiKeys.get(raw);
+    if (!id) {
+      id = `xnode-${nextNodeUiSeq++}`;
+      nodeUiKeys.set(raw, id);
+    }
+    return id;
+  }
+
+  function transferNodeUiKey(prevNode, nextNode) {
+    const rawPrev = toRaw(prevNode);
+    const rawNext = toRaw(nextNode);
+    if (!rawNext || typeof rawNext !== "object") return "";
+    const existing = rawPrev && typeof rawPrev === "object" ? nodeUiKeys.get(rawPrev) : undefined;
+    const id = existing || `xnode-${nextNodeUiSeq++}`;
+    nodeUiKeys.set(rawNext, id);
+    return id;
+  }
+
+  function stripMetaJson(node) {
+    const raw = toRaw(node);
+    if (!raw || typeof raw !== "object") return "";
+    const { _subId: _ignoredId, _subIds: _ignoredIds, ...clean } = raw;
+    return JSON.stringify(clean);
+  }
+
+  function syncXrayNodeOrder() {
+    const order = (cfg.value.nodes || [])
+      .map((n) => String(toRaw(n)?.tag || "").trim())
+      .filter(Boolean);
+    if (order.length) cfg.value.nodeOrder = order;
+    else delete cfg.value.nodeOrder;
+  }
+
+  function syncSubscriptionXrayNode(prevNode, nextNode) {
+    const rawPrev = toRaw(prevNode);
+    const ids = nodeSubscriptionIds(rawPrev).filter((id) => id !== SUBSCRIPTION_MANUAL_ID);
+    if (!ids.length) return;
+    const prevFp = stripMetaJson(rawPrev);
+    const prevTag = String(rawPrev?.tag ?? "");
+    const rawNext = nextNode ? toRaw(nextNode) : null;
+    const cleanNext = rawNext
+      ? (() => {
+          const { _subId: _ignoredId, _subIds: _ignoredIds, ...rest } = rawNext;
+          return rest;
+        })()
+      : null;
+
+    for (const subId of ids) {
+      const sub = (state.project.subscriptions || []).find((s) => s.id === subId);
+      if (!sub) continue;
+      const currentList = toRaw(subscriptionNodes(sub, "xray"));
+      if (!Array.isArray(currentList) || !currentList.length) continue;
+      let matchIdx = currentList.findIndex(
+        (item) => toRaw(item) === rawPrev || stripMetaJson(item) === prevFp,
+      );
+      if (matchIdx < 0 && prevTag) {
+        matchIdx = currentList.findIndex((item) => String(toRaw(item)?.tag ?? "") === prevTag);
+      }
+      if (matchIdx < 0) continue;
+      if (sub.url && sub.liveNodesByClient?.xray) {
+        rememberSubCache?.(sub);
+      }
+      const nextList = currentList.slice();
+      if (cleanNext) {
+        nextList[matchIdx] = markRaw({ ...cleanNext, _subIds: [sub.id] });
+      } else {
+        nextList.splice(matchIdx, 1);
+      }
+      if (sub.liveNodesByClient && Object.hasOwn(sub.liveNodesByClient, "xray")) {
+        delete sub.liveNodesByClient.xray;
+        if (!Object.keys(sub.liveNodesByClient).length) delete sub.liveNodesByClient;
+      }
+      (sub.nodesByClient ??= {}).xray = markRaw(nextList);
+      (sub.nodeCounts ??= {}).xray = nextList.length;
+    }
+  }
 
   function deferExpandedDelete(key) {
     if (!state.expandedEntries.has(key)) return;
@@ -197,7 +287,7 @@ export function createConfigMutations({
     );
     const resolvedType = type || base.type || "select";
     const isGroupType =
-      state.project.client !== "singbox" || SINGBOX_GROUP_TYPES.has(resolvedType);
+      !isSingboxClient(state.project.client) || SINGBOX_GROUP_TYPES.has(resolvedType);
     const defaultName =
       resolvedType === "direct"
         ? "DIRECT-OUT"
@@ -228,6 +318,16 @@ export function createConfigMutations({
             excludeFilter: "",
             members: [],
             ...(resolvedType === "hysteria2" ? { tlsEnabled: true } : {}),
+            ...(resolvedType === "masque"
+              ? { profile: "cloudflare", vhttp: "auto", serverPort: 443, mtu: 1280 }
+              : {}),
+            ...(resolvedType === "trusttunnel"
+              ? { serverPort: 443, tlsEnabled: true, tlsUtlsFingerprint: "chrome" }
+              : {}),
+            ...(resolvedType === "wireguard"
+              ? { mtu: 1280, allowedIps: "0.0.0.0/0\n::/0" }
+              : {}),
+            ...(resolvedType === "impair" ? { impairStart: "process" } : {}),
             values: resolvedType === "custom" ? customText : "",
           }),
     };
@@ -274,6 +374,105 @@ export function createConfigMutations({
       deferExpandedDelete(entryKey("balancers", removed.id ?? index));
     cfg.value.balancers?.splice(index, 1);
     shiftAddPositionAfterDelete("balancers", index);
+    save({ markCustom: true });
+  }
+
+  function addXrayNode(index = 0, protocol = "vless") {
+    const list = (cfg.value.nodes ??= []);
+    const existingTags = list
+      .map((n) => String(toRaw(n)?.tag || "").trim())
+      .filter(Boolean);
+    const tag = uniqueLabel(["DIRECT", "REJECT", "dns-out", ...existingTags], "proxy");
+    const node = markRaw({
+      ...newXrayProxyNode(tag, protocol),
+      _subIds: [SUBSCRIPTION_MANUAL_ID],
+    });
+    const pos = Math.max(0, Math.min(index, list.length));
+    const hasSubNodes = list.some((n) =>
+      nodeSubscriptionIds(toRaw(n)).some((id) => id !== SUBSCRIPTION_MANUAL_ID),
+    );
+    list.splice(pos, 0, node);
+    if (hasSubNodes || (Array.isArray(cfg.value.nodeOrder) && cfg.value.nodeOrder.length)) {
+      syncXrayNodeOrder();
+    }
+    state.expandedEntries.add(entryKey("nodes", nodeUiKey(node)));
+    clearClientManualText?.("xray");
+    state.editedSources.add("xray");
+    save({ markCustom: true });
+    return node;
+  }
+
+  function updateXrayNode(index, nextNode, { typingGroup, markCustom = true } = {}) {
+    const list = cfg.value.nodes;
+    if (!Array.isArray(list) || index < 0 || index >= list.length) return null;
+    if (!nextNode || typeof nextNode !== "object" || Array.isArray(nextNode)) return null;
+    const prev = list[index];
+    const rawPrev = toRaw(prev);
+    const rawNext = toRaw(nextNode);
+    const prevIds = nodeSubscriptionIds(rawPrev);
+    const nextIds = nodeSubscriptionIds(rawNext);
+    const effectiveIds = nextIds.length
+      ? nextIds
+      : prevIds.length
+        ? prevIds
+        : [SUBSCRIPTION_MANUAL_ID];
+    const { _subId: _ignoredSubId, _subIds: _ignoredSubIds, ...cleanNext } = rawNext;
+    const next = markRaw({ ...cleanNext, _subIds: [...effectiveIds] });
+    transferNodeUiKey(prev, next);
+
+    const prevKey = entryStateKey("nodes", rawPrev, index);
+    const nextKey = entryStateKey("nodes", next, index);
+    if (
+      prevKey !== nextKey &&
+      cfg.value.entryEnabled &&
+      Object.hasOwn(cfg.value.entryEnabled, prevKey)
+    ) {
+      const val = cfg.value.entryEnabled[prevKey];
+      delete cfg.value.entryEnabled[prevKey];
+      if (val === false) cfg.value.entryEnabled[nextKey] = false;
+    }
+
+    list.splice(index, 1, next);
+    if (
+      Array.isArray(cfg.value.nodeOrder) &&
+      cfg.value.nodeOrder.length &&
+      String(rawPrev?.tag ?? "") !== String(next.tag ?? "")
+    ) {
+      syncXrayNodeOrder();
+    }
+    syncSubscriptionXrayNode(rawPrev, next);
+    clearClientManualText?.("xray");
+    state.editedSources.add("xray");
+    if (typingGroup && saveTyping) {
+      saveTyping(typingGroup, { markCustom });
+    } else {
+      save({ markCustom });
+    }
+    return next;
+  }
+
+  function deleteXrayNode(index) {
+    const list = cfg.value.nodes;
+    if (!Array.isArray(list) || index < 0 || index >= list.length) return;
+    const removed = list[index];
+    const rawRemoved = toRaw(removed);
+    if (removed) {
+      deferExpandedDelete(entryKey("nodes", nodeUiKey(removed)));
+      const stateKey = entryStateKey("nodes", rawRemoved, index);
+      if (cfg.value.entryEnabled && Object.hasOwn(cfg.value.entryEnabled, stateKey)) {
+        delete cfg.value.entryEnabled[stateKey];
+      }
+    }
+    list.splice(index, 1);
+    if (!list.length) {
+      delete cfg.value.nodeOrder;
+    } else if (Array.isArray(cfg.value.nodeOrder) && cfg.value.nodeOrder.length) {
+      syncXrayNodeOrder();
+    }
+    syncSubscriptionXrayNode(rawRemoved, null);
+    shiftAddPositionAfterDelete("nodes", index);
+    clearClientManualText?.("xray");
+    state.editedSources.add("xray");
     save({ markCustom: true });
   }
 
@@ -480,6 +679,16 @@ export function createConfigMutations({
       if (commit) commitReorder(zone);
       return;
     }
+    if (zone === "nodes" && Array.isArray(cfg.value.nodes)) {
+      reorder(cfg.value.nodes, from, to);
+      if (state.project.client === "xray") {
+        syncXrayNodeOrder();
+        clearClientManualText?.("xray");
+        state.editedSources.add("xray");
+      }
+      if (commit) commitReorder(zone);
+      return;
+    }
     if (zone === "inbound.entries") {
       const order = state.project.uiOrder[state.project.client]?.inboundEntries;
       if (order) reorder(order, from, to);
@@ -612,6 +821,7 @@ export function createConfigMutations({
 
   return {
     entryKey,
+    nodeUiKey,
     isExpanded,
     setExpanded,
     currentTab,
@@ -629,6 +839,9 @@ export function createConfigMutations({
     deleteGroup,
     addBalancer,
     deleteBalancer,
+    addXrayNode,
+    updateXrayNode,
+    deleteXrayNode,
     addDnsServer,
     deleteDnsServer,
     addDnsRule,

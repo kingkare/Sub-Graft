@@ -813,7 +813,10 @@ export function createPublicationController({
     state.project.subscriptions = [...sources.values()];
     const targetConfig = state.project.clients[client];
     if (targetConfig) {
-      targetConfig.nodes = mergeSubscriptionNodes(state.project.subscriptions, client, targetConfig.nodes, { keepUncached: true });
+      targetConfig.nodes = mergeSubscriptionNodes(state.project.subscriptions, client, targetConfig.nodes, {
+        keepUncached: true,
+        nodeOrder: targetConfig.nodeOrder,
+      });
     }
   }
 
@@ -964,7 +967,10 @@ export function createPublicationController({
       (untouchedOnDevice || (signature(current.config) === clean && signature(publicTemplate(remote.config)) === clean));
     if (restoreConfig) {
       // Local persistence omits credentials, so restore those fields when the saved config still matches.
-      const mergedNodes = mergeSubscriptionNodes(state.project.subscriptions, client, remote.config.nodes, { keepUncached: true });
+      const mergedNodes = mergeSubscriptionNodes(state.project.subscriptions, client, remote.config.nodes, {
+        keepUncached: true,
+        nodeOrder: remote.config.nodeOrder,
+      });
       markClientHydrated?.(client);
       state.project.clients[client] = { ...remote.config, nodes: mergedNodes };
       delete state.manualNodesTextByClient[client];
@@ -974,7 +980,7 @@ export function createPublicationController({
       const manualNodes = (remote.config.nodes || []).filter(isManualNode);
       if (manualNodes.length && targetCfg) {
         targetCfg.nodes = mergeSubscriptionNodes(state.project.subscriptions, client,
-          [...manualNodes, ...targetCfg.nodes], { keepUncached: true });
+          [...manualNodes, ...targetCfg.nodes], { keepUncached: true, nodeOrder: targetCfg.nodeOrder });
         delete state.manualNodesTextByClient[client];
         delete state.manualNodesErrorsByClient[client];
         delete state.manualNodesWarningsByClient[client];
@@ -1255,7 +1261,10 @@ export function createPublicationController({
         });
       }
       if (published.some((source) => source.nodesByClient || source.liveNodesByClient)) {
-        item.config.nodes = mergeSubscriptionNodes(published, item.client, item.config.nodes, { keepUncached: true });
+        item.config.nodes = mergeSubscriptionNodes(published, item.client, item.config.nodes, {
+          keepUncached: true,
+          nodeOrder: item.config.nodeOrder,
+        });
       }
       markClientHydrated?.(item.client);
       state.project.clients[item.client] = item.config;

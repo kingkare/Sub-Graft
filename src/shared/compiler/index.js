@@ -6,6 +6,8 @@ import {
   activeClientConfig,
   excludesSubscriptionNodes,
   isEntryEnabled,
+  isSingboxClient,
+  isSingboxLx,
   lines,
   onlyManualNodes,
   usesRemoteSubscriptions,
@@ -289,7 +291,8 @@ export function compile(
     const comments = createDisabledComments();
     let config, text;
     if (client === "clash") config = clashConfig(c, rawConfig, comments, remoteSubscriptions, mode, locale);
-    else if (client === "singbox") config = singboxConfig(c, rawConfig, comments, omittedGroups, locale);
+    else if (isSingboxClient(client))
+      config = singboxConfig(c, rawConfig, comments, omittedGroups, locale, { isLx: isSingboxLx(client) });
     else if (client === "xray")
       config = xrayConfig(c, { customRules, rawConfig, comments, mode, locale });
     else text = iniConfig(c, client, rawConfig, remoteSubscriptions, mode, locale);
@@ -362,7 +365,7 @@ export function compile(
           }
         }
       }
-      if (client === "singbox") {
+      if (isSingboxClient(client)) {
         assertSingbox115Config(config, locale);
       }
       text =

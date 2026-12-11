@@ -3,6 +3,7 @@ import { normalizeLocale, saveSavedLocale, setLocale as setGlobalLocale } from "
 import {
   SUBSCRIPTION_MANUAL_ID,
   clone,
+  isSingboxClient,
   nodeSubscriptionIds,
   stripSecrets,
   supportsOptionalSubscriptionNodes,
@@ -459,7 +460,7 @@ export function createPersistenceController({
           restoredSubs,
           clientId,
           clientCfg.nodes || [],
-          { keepUncached: true },
+          { keepUncached: true, nodeOrder: clientCfg.nodeOrder },
         );
       }
     }
@@ -481,7 +482,10 @@ export function createPersistenceController({
       state.page = "general";
     }
     if (changedClient) {
-      const nextRepoId = state.project.client === "singbox" ? "sing" : "meta";
+      if (isSingboxClient(state.project.client)) {
+        state.lastSingboxVariant = state.project.client;
+      }
+      const nextRepoId = isSingboxClient(state.project.client) ? "sing" : "meta";
       if (state.repoId !== nextRepoId) {
         state.repoId = nextRepoId;
         if (onRepoReset) {

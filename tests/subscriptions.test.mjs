@@ -85,6 +85,8 @@ test('buildImportUrl encodes UTF-8 and non-ASCII URLs safely without unescape()'
 
   const singbox = buildImportUrl(link, 'singbox', '香港节点');
   assert.equal(singbox, `sing-box://import-remote-profile?url=${encodeURIComponent(link)}#${encodeURIComponent('香港节点')}`);
+  const singboxLx = buildImportUrl(link, 'singbox-lx', 'LX 节点');
+  assert.equal(singboxLx, `sing-box://import-remote-profile?url=${encodeURIComponent(link)}#${encodeURIComponent('LX 节点')}`);
 });
 
 

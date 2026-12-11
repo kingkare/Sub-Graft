@@ -398,7 +398,7 @@ const DIALER_JSON_KEYS = [
 
 export const SINGBOX_DIALER_JSON_KEYS = DIALER_JSON_KEYS;
 export const SINGBOX_REMOVED_OUTBOUND_TYPES = new Set(["block", "dns"]);
-export const SINGBOX_SERVERLESS_OUTBOUND_TYPES = new Set(["tor", "bridge", "tailcat"]);
+export const SINGBOX_SERVERLESS_OUTBOUND_TYPES = new Set(["tor", "bridge", "tailcat", "impair"]);
 export const SINGBOX_ENDPOINT_TYPES = new Set([
   "wireguard",
   "tailscale",
@@ -430,6 +430,7 @@ export const SINGBOX_SERVERLESS_DNS_TYPES = new Set([
   "tailscale",
   "openconnect",
   "openvpn",
+  "group",
 ]);
 
 export const SINGBOX_SERVERLESS_DIALER_DNS_TYPES = new Set(["local", "dhcp", "mdns"]);
@@ -489,6 +490,90 @@ export const SINGBOX_HYSTERIA2_OUTBOUND_KEYS = [
   "down_mbps",
   "bbr_profile",
   "obfs",
+  "tls",
+];
+
+export const SINGBOX_LX_DNS_GROUP_KEYS = [
+  "servers",
+  "mode",
+  "error_ttl",
+  "win_ttl",
+  "hosts",
+];
+
+export const SINGBOX_LX_URLTEST_KEYS = ["mode", "balancer"];
+
+export const SINGBOX_LX_CHAIN_KEYS = [
+  "type",
+  "tag",
+  "outbounds",
+  "interrupt_exist_connections",
+  "rewrite",
+];
+
+export const SINGBOX_LX_MASQUE_KEYS = [
+  "profile",
+  "vhttp",
+  "uri",
+  "private_key",
+  "public_key",
+  "ip",
+  "ipv6",
+  "mtu",
+  "idle_timeout",
+  "keep_alive_period",
+  "network_list",
+  "tls",
+];
+
+export const SINGBOX_LX_TRUSTTUNNEL_KEYS = [
+  "quic",
+  "quic_congestion_control",
+  "health_check",
+  "idle_timeout",
+  "tls",
+];
+
+export const SINGBOX_LX_IMPAIR_KEYS = ["link_params", "seed", "start"];
+
+export const SINGBOX_LX_WIREGUARD_KEYS = [
+  "system",
+  "mtu",
+  "address",
+  "private_key",
+  "peers",
+  "jc",
+  "jmin",
+  "jmax",
+  "s1",
+  "s2",
+  "s3",
+  "s4",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "i1",
+  "i2",
+  "i3",
+  "i4",
+  "i5",
+  "id",
+  "ip",
+  "ib",
+  "header_protection_key",
+  "content_padding_addition",
+  "rekey_after_time",
+  "rekey_timeout",
+  "reject_after_time",
+  "keepalive_timeout",
+  "max_handshake_attempts",
+  "random_trailers",
+  "disable_cookies",
+];
+
+export const SINGBOX_LX_TRUSTTUNNEL_INBOUND_KEYS = [
+  "quic_congestion_control",
   "tls",
 ];
 

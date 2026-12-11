@@ -1,5 +1,5 @@
 import { getLocale, tx } from "../shared/i18n.js";
-import { CLIENTS, hydratePresetConfig, isBuiltinTemplateFor, templatesFor } from "../shared/model.js";
+import { CLIENTS, hydratePresetConfig, isBuiltinTemplateFor, templatesFor, uiClientId } from "../shared/model.js";
 
 export function groupedTemplates(client, locale = getLocale()) {
   const list = templatesFor(client, locale);
@@ -41,13 +41,14 @@ export function presetUrl(client, mode = "simple", locale = getLocale()) {
   }
   const rawBase = import.meta.env?.BASE_URL || "/";
   const base = rawBase.endsWith("/") ? rawBase : rawBase + "/";
-  return base + "presets/" + encodeURIComponent(client) + "-" + encodeURIComponent(mode) + ".json";
+  const fileClient = uiClientId(client);
+  return base + "presets/" + encodeURIComponent(fileClient) + "-" + encodeURIComponent(mode) + ".json";
 }
 
 const inFlightByCache = new WeakMap();
 const defaultInFlight = new Map();
 
-export async function fetchBuiltinPreset(
+async function fetchBuiltinPresetRaw(
   client,
   mode = "simple",
   { fetchImpl = globalThis.fetch, cache, locale = getLocale() } = {},
@@ -88,5 +89,30 @@ export async function fetchBuiltinPreset(
     }
     raw = await pending;
   }
-  return hydratePresetConfig(raw, mode);
+  return raw;
+}
+
+export async function prefetchBuiltinPreset(
+  client,
+  mode = "simple",
+  opts = {},
+) {
+  if (!Object.hasOwn(CLIENTS, client) || !isBuiltinTemplateFor(client, mode)) {
+    return false;
+  }
+  try {
+    await fetchBuiltinPresetRaw(client, mode, opts);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchBuiltinPreset(
+  client,
+  mode = "simple",
+  opts = {},
+) {
+  const raw = await fetchBuiltinPresetRaw(client, mode, opts);
+  return hydratePresetConfig(raw, mode, client);
 }

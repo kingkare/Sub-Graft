@@ -1,5 +1,5 @@
 import { getLocale, tx } from "./i18n.js";
-import { isEntryEnabled, lines, XRAY_SERVER_INBOUND_PROTOCOLS } from "./model.js";
+import { applyNodeOrder, isEntryEnabled, lines, XRAY_SERVER_INBOUND_PROTOCOLS } from "./model.js";
 import {
   addArrayComment,
   addMapComment,
@@ -666,14 +666,9 @@ export function xrayConfig(
   const p = config.panel || {};
   const routing = config.routing || {};
 
-  const rawNodes = Array.isArray(config.nodes) ? config.nodes : [];
-  const nodes = rawNodes.map((node) => {
+  const formatXrayNode = (node) => {
     const { _native, _subId, _subIds, ...item } = node;
-    if (
-      o.muxEnabled &&
-      !item.mux &&
-      !isXrayNoMuxNode(item)
-    ) {
+    if (o.muxEnabled && !item.mux && !isXrayNoMuxNode(item)) {
       item.mux = {
         enabled: true,
         concurrency: optInt(o.muxConcurrency) ?? 8,
@@ -682,7 +677,37 @@ export function xrayConfig(
       };
     }
     return item;
-  });
+  };
+
+  const nodes = [];
+  if (mode === "full" && rawConfig) {
+    const indexedNodes = (Array.isArray(rawConfig.nodes) ? rawConfig.nodes : []).map(
+      (node, rawIdx) => ({ node, rawIdx }),
+    );
+    const ordered = applyNodeOrder(
+      indexedNodes,
+      rawConfig.nodeOrder || config.nodeOrder,
+      (entry) => entry.node,
+    );
+    for (const { node, rawIdx } of ordered) {
+      if (!node || typeof node !== "object") continue;
+      const item = formatXrayNode(node);
+      if (isEntryEnabled(rawConfig, "nodes", node, rawIdx)) {
+        nodes.push(item);
+      } else if (comments) {
+        addArrayComment(comments, "outbounds", nodes.length, JSON.stringify(item, null, 2));
+      }
+    }
+  } else {
+    const rawNodes = applyNodeOrder(
+      Array.isArray(config.nodes) ? config.nodes : [],
+      config.nodeOrder,
+    );
+    for (const node of rawNodes) {
+      if (!node || typeof node !== "object") continue;
+      nodes.push(formatXrayNode(node));
+    }
+  }
 
   const directSettings = {};
   const directStream = {};

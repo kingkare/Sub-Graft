@@ -5,18 +5,55 @@ export const entryStateKey = (kind, item, index = 0) =>
   kind +
   ":" +
   (item && typeof item === "object"
-    ? (item.id ?? item.tag ?? index)
+    ? (item.id ?? (typeof item.tag === "string" && item.tag ? item.tag : undefined) ?? index)
     : item || index);
 
 export const isEntryEnabled = (config, kind, item, index = 0) =>
   item?.enabled !== false &&
   config.entryEnabled?.[entryStateKey(kind, item, index)] !== false;
 
+export function applyNodeOrder(nodes, order, getNode = (item) => item) {
+  if (!Array.isArray(nodes)) return [];
+  if (nodes.length < 2 || !Array.isArray(order) || !order.length) return nodes;
+  const buckets = new Map();
+  for (let i = 0; i < nodes.length; i++) {
+    const item = getNode(nodes[i]);
+    const tag = String(item?.tag ?? "").trim();
+    if (!tag) continue;
+    let queue = buckets.get(tag);
+    if (!queue) {
+      queue = [];
+      buckets.set(tag, queue);
+    }
+    queue.push(i);
+  }
+  if (!buckets.size) return nodes;
+  const used = new Set();
+  const result = [];
+  for (const rawTag of order) {
+    const tag = String(rawTag ?? "").trim();
+    if (!tag) continue;
+    const queue = buckets.get(tag);
+    if (!queue || !queue.length) continue;
+    const idx = queue.shift();
+    used.add(idx);
+    result.push(nodes[idx]);
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    if (!used.has(i)) result.push(nodes[i]);
+  }
+  return result;
+}
+
 export function activeClientConfig(config) {
   const { nodes: rawNodes, ...rest } = config || {};
   const c = clone(rest);
-  c.nodes = Array.isArray(rawNodes) ? rawNodes.slice() : [];
   const active = (kind) => (item, index) => isEntryEnabled(c, kind, item, index);
+  const filteredNodes = (Array.isArray(rawNodes) ? rawNodes.slice() : []).filter(active("nodes"));
+  c.nodes =
+    Array.isArray(c.nodeOrder) && c.nodeOrder.length
+      ? applyNodeOrder(filteredNodes, c.nodeOrder)
+      : filteredNodes;
   const disabledRuleSources = new Set(
     (c.rules || [])
       .filter((item, index) => !active("rules")(item, index))

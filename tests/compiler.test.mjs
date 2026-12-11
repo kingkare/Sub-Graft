@@ -7,9 +7,19 @@ import {compile,compileNodeRegex,compileSection,deepMerge,mergeNodes,parseNodes,
   validatePublishedArtifact,
   formatDuration,formatIniRemoteProxyLine,formatNodeFile,parseIni,parseJsonc,extractConfigSection} from '../src/shared/compiler.js';
 import {addArrayComment,createDisabledComments,normalizeSingboxInboundNetwork,stringifyJsonWithComments} from '../src/shared/compiler/shared.js';
-import {CLIENTS,SUBSCRIPTION_ALL_ID,SUBSCRIPTION_MANUAL_ID,SENSITIVE_TEXT_RE,defaultClient,defaultRoutingPreset,groupIncludedSubscriptions,hasSensitiveText,isManualNode,newProject,newRule,publicTemplate,ruleTypeField,ruleTypeLabel,ruleTypesFor,stripNodeMeta,validateProject,stripSecrets,stripSensitiveObject,activeClientConfig,entryStateKey} from '../src/shared/model.js';
+import {CLIENTS,UI_CLIENTS,SUBSCRIPTION_ALL_ID,SUBSCRIPTION_MANUAL_ID,SENSITIVE_TEXT_RE,applyNodeOrder,defaultClient,defaultRoutingPreset,groupIncludedSubscriptions,hasSensitiveText,isManualNode,isSingboxClient,newProject,newRule,newSingboxInbound,publicTemplate,ruleTypeField,ruleTypeLabel,ruleTypesFor,stripNodeMeta,validateProject,stripSecrets,stripSensitiveObject,activeClientConfig,entryStateKey} from '../src/shared/model.js';
 import {syncSectionToConfig} from '../src/shared/section-sync.js';
 import {clashToXray} from '../src/shared/xray.js';
+import {
+  changeXrayNodeProtocol,
+  newXrayProxyNode,
+  parseEditedXrayNode,
+  patchXrayNode,
+  readXrayNodeFields,
+  serializeXrayNode,
+  xrayNodePreview,
+  xrayNodeTypeBadge,
+} from '../src/utils/xray-node.js';
 
 const clients=['clash','singbox','loon','quantumultx','shadowrocket'];
 
@@ -64,11 +74,13 @@ test('MITM native extension switches comment out disabled rewrite and script ent
 });
 
 test('client catalog exposes independent routing and simple templates without Surge',()=>{
-  assert.deepEqual(Object.keys(CLIENTS),['clash','singbox','xray','loon','quantumultx','shadowrocket']);
-  for(const client of clients)for(const mode of ['routing','simple']){
+  assert.deepEqual(Object.keys(UI_CLIENTS),['clash','singbox','xray','loon','quantumultx','shadowrocket']);
+  assert.deepEqual(Object.keys(CLIENTS),['clash','singbox','singbox-lx','xray','loon','quantumultx','shadowrocket']);
+  for(const client of [...clients,'singbox-lx'])for(const mode of ['routing','simple']){
     const config=createPreset(client,mode);
     assert.equal(config.templateId,mode);
     assert.equal(config.templateName, mode === 'routing' ? '完整分流+去广告' : '默认分流');
+    if (client === 'singbox-lx') assert.ok(config.lx && typeof config.lx === 'object');
   }
 });
 
@@ -1008,7 +1020,7 @@ test('sing-box clears stale nativeBase fields on edit/type-switch and requires n
       cfg.excludeSubscriptionNodes = false;
     }
     const res=compile(cfg,client,{mode:'full'});
-    if (client === 'singbox') {
+    if (isSingboxClient(client)) {
       assert.match(res.errors.join('\n'), /没有可用代理节点/);
       assert.equal(res.text, '');
       continue;
@@ -2871,4 +2883,503 @@ test("B1 regressions (#56 & optimization): disabled sing-box endpoints comment, 
   assert.equal(xrNode.mux, undefined);
   assert.equal(xrNode._subId, "s1");
   assert.equal(xrNoMutRes.config.outbounds.find((o) => o.tag === "N-XR").mux.enabled, true);
+});
+
+test("Xray node ordering, toggling, commenting, validation, secret stripping, and structured editing helpers", () => {
+  // 1. applyNodeOrder handles reorder, unlisted new nodes, and duplicate tags safely
+  const ordered = applyNodeOrder(
+    [{ tag: "A" }, { tag: "B" }, { tag: "C" }, { tag: "D" }],
+    ["C", "A"],
+  );
+  assert.deepEqual(ordered.map((n) => n.tag), ["C", "A", "B", "D"]);
+  const dupOrdered = applyNodeOrder(
+    [{ tag: "X", v: 1 }, { tag: "Y" }, { tag: "X", v: 2 }],
+    ["X", "X", "Y"],
+  );
+  assert.deepEqual(dupOrdered, [{ tag: "X", v: 1 }, { tag: "X", v: 2 }, { tag: "Y" }]);
+
+  // 2. Xray compilation respects nodeOrder and entryEnabled["nodes:<tag>"], comments out disabled nodes in full mode only
+  const xr = createPreset("xray", "simple");
+  xr.nodes = [
+    { tag: "HK-1", protocol: "vless", settings: { address: "hk.example", port: 443, id: "u1", encryption: "none" } },
+    { tag: "JP-1", protocol: "trojan", settings: { address: "jp.example", port: 443, password: "pw" } },
+    { tag: "US-1", protocol: "shadowsocks", settings: { address: "us.example", port: 8388, method: "aes-128-gcm", password: "pw2" } },
+  ];
+  xr.nodeOrder = ["US-1", "JP-1", "HK-1"];
+  xr.entryEnabled[entryStateKey("nodes", xr.nodes[2], 2)] = false; // disable US-1
+
+  const fullRes = compile(xr, "xray", { mode: "full" });
+  assert.deepEqual(fullRes.errors, []);
+  const proxyTags = fullRes.config.outbounds
+    .filter((o) => !["DIRECT", "REJECT", "dns-out"].includes(o.tag))
+    .map((o) => o.tag);
+  assert.deepEqual(proxyTags, ["JP-1", "HK-1"]);
+  // Disabled US-1 appears commented in JSONC preview
+  assert.match(fullRes.text, /\/\/\s*\{\n\s*\/\/\s*"tag":\s*"US-1"/);
+  // Template mode emits neither active nor commented proxy nodes
+  const tplRes = compile(xr, "xray", { mode: "template" });
+  assert.deepEqual(tplRes.errors, []);
+  assert.doesNotMatch(tplRes.text, /US-1|JP-1|HK-1/);
+
+  // 3. section-sync rules respects nodeOrder and disabled first node when mapping PROXY
+  const xrRules = extractConfigSection(fullRes, "xray", "rules");
+  const syncedRules = syncSectionToConfig("xray", "rules", xrRules.text, xr, [], { mode: "full" });
+  assert.deepEqual(syncedRules.errors, []);
+  assert.equal(syncedRules.config.final, "PROXY");
+
+  // 4. validateXray rejects empty tag, reserved tag, or non-proxy protocol on section "groups"
+  const badTag = createPreset("xray", "simple");
+  badTag.nodes = [{ tag: "", protocol: "vless", settings: { address: "a.test", port: 443 } }];
+  const badTagRes = compile(badTag, "xray", { mode: "full" });
+  assert.ok(badTagRes.errorDetails.some((d) => d.section === "groups"));
+
+  const reservedTag = createPreset("xray", "simple");
+  reservedTag.nodes = [{ tag: "DIRECT", protocol: "vless", settings: { address: "a.test", port: 443 } }];
+  const reservedRes = compile(reservedTag, "xray", { mode: "full" });
+  assert.ok(reservedRes.errorDetails.some((d) => d.section === "groups"));
+
+  const nonProxy = createPreset("xray", "simple");
+  nonProxy.nodes = [{ tag: "N1", protocol: "freedom", settings: {} }];
+  const nonProxyRes = compile(nonProxy, "xray", { mode: "full" });
+  assert.ok(nonProxyRes.errorDetails.some((d) => d.section === "groups"));
+
+  // 5. stripSecrets & validateProject strip nodeOrder and nodes:* entryEnabled keys so node tags never leak
+  const proj = newProject();
+  proj.clients.xray = xr;
+  const stripped = stripSecrets(proj);
+  assert.equal(stripped.clients.xray.nodeOrder, undefined);
+  assert.equal(stripped.clients.xray.entryEnabled["nodes:US-1"], undefined);
+  const validated = validateProject(proj);
+  assert.equal(validated.clients.xray.nodeOrder, undefined);
+  assert.equal(validated.clients.xray.entryEnabled["nodes:US-1"], undefined);
+
+  // 6. xray-node.js structured patcher preserves both flat v26 and legacy vnext/servers shapes + extra native fields
+  const legacyVless = {
+    tag: "Legacy-VLESS",
+    protocol: "vless",
+    settings: {
+      vnext: [{ address: "1.2.3.4", port: 443, users: [{ id: "old-uuid", encryption: "none", flow: "xtls-rprx-vision" }] }],
+    },
+    streamSettings: {
+      network: "xhttp",
+      security: "reality",
+      xhttpSettings: { path: "/old", mode: "auto", xmux: { maxConcurrency: "16" } },
+      realitySettings: { serverName: "sni.example", publicKey: "pk-legacy", shortId: "ab", fingerprint: "chrome" },
+      sockopt: { mark: 255 },
+    },
+    _subIds: ["sub-1"],
+  };
+  assert.equal(xrayNodeTypeBadge(legacyVless), "vless");
+  assert.equal(xrayNodePreview(legacyVless), "1.2.3.4:443 · xhttp · reality");
+  const fields = readXrayNodeFields(legacyVless);
+  assert.equal(fields.uuid, "old-uuid");
+  assert.equal(fields.realityPublicKey, "pk-legacy");
+
+  let edited = patchXrayNode(legacyVless, "address", "2001:db8::1");
+  edited = patchXrayNode(edited, "uuid", "new-uuid");
+  edited = patchXrayNode(edited, "xhttpPath", "/new");
+  edited = patchXrayNode(edited, "realityPublicKey", "pk-updated");
+  edited = patchXrayNode(edited, "dialerProxy", "Relay-1");
+  assert.equal(edited.settings.vnext[0].address, "2001:db8::1");
+  assert.equal(edited.settings.vnext[0].users[0].id, "new-uuid");
+  assert.equal(edited.streamSettings.xhttpSettings.path, "/new");
+  assert.deepEqual(edited.streamSettings.xhttpSettings.xmux, { maxConcurrency: "16" });
+  assert.equal(edited.streamSettings.realitySettings.publicKey, "pk-updated");
+  assert.equal(edited.streamSettings.sockopt.mark, 255);
+  assert.equal(edited.streamSettings.sockopt.dialerProxy, "Relay-1");
+  assert.deepEqual(edited._subIds, ["sub-1"]);
+  assert.equal(xrayNodePreview(edited), "[2001:db8::1]:443 · xhttp · reality");
+
+  // Protocol switch preserves tag & address/port
+  const switched = changeXrayNodeProtocol(newXrayProxyNode("MyNode", "vless"), "wireguard");
+  assert.equal(switched.protocol, "wireguard");
+  assert.equal(switched.tag, "MyNode");
+  const switchedBack = changeXrayNodeProtocol(
+    patchXrayNode(switched, "wgEndpoint", "wg.example:51820"),
+    "trojan",
+  );
+  assert.equal(switchedBack.protocol, "trojan");
+  assert.equal(switchedBack.settings.address, "wg.example");
+  assert.equal(switchedBack.settings.port, 51820);
+
+  // JSON serialize & parse guards non-proxy protocols and prototype pollution
+  assert.doesNotMatch(serializeXrayNode(edited), /_subIds/);
+  const parsedOk = parseEditedXrayNode('{ "tag": "J1", "protocol": "vless", "__proto__": { "polluted": true }, "settings": { "address": "a.test", "port": 443 } }');
+  assert.equal(parsedOk.error, undefined);
+  assert.equal(parsedOk.node.tag, "J1");
+  assert.equal(Object.hasOwn(parsedOk.node, "__proto__"), false);
+  const parsedBad = parseEditedXrayNode('{ "tag": "D", "protocol": "freedom" }');
+  assert.ok(parsedBad.error);
+});
+
+test('sing-box-lx compiles root lx block, urltest balancer/hold, LX outbounds/AWG endpoints, trusttunnel inbound, DNS group, and VLESS encryption+xhttp', () => {
+  const cfg = createPreset('singbox-lx', 'simple');
+  cfg.lx = {
+    ...cfg.lx,
+    detourMode: 'custom',
+    detourMtuAlign: 'clamp',
+    detourStripMode: 'custom',
+    detourStripTlsFragment: 'true',
+    detourStripTlsSpoof: 'false',
+    detourExceptOutbounds: '🟢 DIRECT',
+    sniffGuardEnabled: true,
+    sniffGuardSniMismatch: 'true',
+    sniffGuardOutboundTypes: 'vless\ntrojan',
+    sniffGuardDetourType: 'wireguard=clean\nsocks=suspect',
+    sniffGuardOverride: true,
+    sniffGuardTlsMethod: 'fragment',
+    sniffGuardTlsDelay: '10ms',
+    sniffGuardTlsPersist: true,
+    sniffGuardQuicMethod: 'fragment',
+    sniffGuardQuicDelay: '5ms',
+    sniffGuardQuicPersist: false,
+    masqueIdleTimeout: '5m',
+    trusttunnelIdleTimeout: '10m',
+    wgConnectedSocket: true,
+    wgReadDatagramCount: 32,
+    wgSendByMtu: false,
+    wgIdleEnabled: true,
+    wgIdleSuspend: '2m',
+    wgIdleSuspendReachable: '5m',
+    wgIdleTeardown: '10m',
+    wgIdleLazyBuild: true,
+    wgIdleBuildMax: 4,
+    wgIdleBuildOverflow: 'evict_lru',
+  };
+  const dnsTags = cfg.dns.servers.filter((s) => s.type !== 'fakeip').slice(0, 2).map((s) => s.tag);
+  cfg.dns.servers.push(
+    { id: 'dns-hosts-1', tag: 'dns-hosts', type: 'hosts', predefined: 'example.com=1.2.3.4' },
+    {
+      id: 'dns-grp-1',
+      tag: 'dns-group',
+      type: 'group',
+      groupServers: dnsTags,
+      groupMode: 'race',
+      errorTtl: '30s',
+      winTtl: '5m',
+      groupHosts: ['dns-hosts'],
+    },
+  );
+  cfg.inbounds.push({
+    ...newSingboxInbound('trusttunnel', 1),
+    tag: 'tt-in',
+    listen: '::',
+    port: 8443,
+    username: 'alice',
+    password: 'tt-in-secret',
+    network: 'tcp',
+    quicCongestionControl: 'bbr',
+    tlsServerName: 'tt.example.com',
+    tlsCertPath: '/etc/ssl/cert.pem',
+    tlsKeyPath: '/etc/ssl/key.pem',
+  });
+  cfg.groups.push(
+    {
+      id: 'lx-vless',
+      name: 'VLESS-XHTTP',
+      type: 'vless',
+      server: 'vless.example.com',
+      serverPort: 443,
+      uuid: '11111111-1111-1111-1111-111111111111',
+      encryption: 'mlkem768x25519plus.native.0rtt.pub',
+      transportType: 'xhttp',
+      xhttpMode: 'packet-up',
+      xhttpHost: 'cdn.example.com',
+      xhttpPath: '/xhttp',
+      xhttpPaddingBytes: '100-300',
+      xhttpNoGrpcHeader: true,
+    },
+    {
+      id: 'lx-masque',
+      name: 'CF-MASQUE',
+      type: 'masque',
+      profile: 'cloudflare',
+      vhttp: 'h3',
+      server: '162.159.192.1',
+      serverPort: 443,
+      privateKey: 'masque-priv-key',
+      publicKey: 'masque-pub-key',
+      ip: '172.16.0.2',
+      ipv6: '2606:4700:110::2',
+      mtu: 1280,
+      idleTimeout: '3m',
+      keepAlivePeriod: '25s',
+      networkList: 'udp\ntcp',
+      tlsServerName: 'consumer-masque.cloudflareclient.com',
+      tlsFragment: true,
+    },
+    {
+      id: 'lx-tt',
+      name: 'TT-Out',
+      type: 'trusttunnel',
+      server: 'tt.example.com',
+      serverPort: 443,
+      username: 'bob',
+      password: 'tt-out-secret',
+      quic: true,
+      quicCongestionControl: 'bbr',
+      healthCheck: true,
+      idleTimeout: '2m',
+      tlsEnabled: true,
+      tlsServerName: 'tt.example.com',
+      tlsAlpn: 'h3',
+    },
+    {
+      id: 'lx-wg',
+      name: 'AWG-Node',
+      type: 'wireguard',
+      server: '198.51.100.10',
+      serverPort: 51820,
+      mtu: 1280,
+      address: '10.66.0.2/32\nfd00::2/128',
+      privateKey: 'wg-priv-key',
+      publicKey: 'wg-peer-pub',
+      preSharedKey: 'wg-psk',
+      allowedIps: '0.0.0.0/0\n::/0',
+      persistentKeepalive: 25,
+      jc: 4,
+      jmin: 40,
+      jmax: 70,
+      s1: 16,
+      s2: 24,
+      s3: 16,
+      s4: 20,
+      h1: '100-200',
+      h2: 2001,
+      h3: 3001,
+      h4: 4001,
+      i1: '<b 0xc700000001><r 16>',
+      headerProtectionKey: 'hp-secret-key',
+      randomTrailers: true,
+      disableCookies: true,
+    },
+    {
+      id: 'lx-impair',
+      name: 'Impair-Lab',
+      type: 'impair',
+      impairProfile: 'custom',
+      impairRate: '10Mbps',
+      impairQueue: '64KB',
+      impairDelay: '40ms',
+      impairJitter: '10ms',
+      impairLoss: '0.02',
+      impairLossBurst: '2',
+      impairSeed: 42,
+      impairStart: '5s',
+    },
+    {
+      id: 'lx-chain',
+      name: 'Dual-Hop',
+      type: 'chain',
+      members: ['CF-MASQUE', 'VLESS-XHTTP'],
+      rewrite: '{"tls":{"server_name":"hop.example.com"}}',
+      interruptExistConnections: true,
+    },
+    {
+      id: 'lx-bal',
+      name: 'LX-Balancer',
+      type: 'url-test',
+      urltestMode: 'balancer',
+      members: ['VLESS-XHTTP', 'TT-Out', 'AWG-Node'],
+      balancerPool: 2,
+      balancerPoolTolerance: 30,
+      balancerStickyHash: ['process', 'domain'],
+    },
+    {
+      id: 'lx-hold',
+      name: 'LX-Hold',
+      type: 'url-test',
+      members: ['VLESS-XHTTP', 'TT-Out'],
+      toleranceHold: true,
+    },
+  );
+  cfg.rules.push({
+    ...newRule(),
+    id: 'lx-sniff-lan',
+    type: 'domain',
+    values: 'lan.example',
+    action: 'sniff',
+    sniffer: ['mdns', 'ssdp'],
+    policy: 'DIRECT',
+  });
+
+  const res = compile(cfg, 'singbox-lx', { mode: 'template' });
+  assert.deepEqual(res.errors, []);
+  // Mobile-AAR-only warning for wg.idle
+  assert.ok(res.warnings.some((w) => /wg\.idle|Android/i.test(w)));
+
+  const out = res.config;
+  assert.deepEqual(out.lx.detour, {
+    mtu_align: 'clamp',
+    strip: { filters: { tls: { fragment: true, spoof: false } } },
+    except_outbounds: ['🟢 DIRECT'],
+  });
+  assert.deepEqual(out.lx.sniff_guard, {
+    nodes: { sni_mismatch: true, outbound_type: ['vless', 'trojan'] },
+    detour_type: { wireguard: 'clean', socks: 'suspect' },
+    override: true,
+    tls: { method: 'fragment', delay: '10ms', persist: true },
+    quic: { method: 'fragment', delay: '5ms' },
+  });
+  assert.deepEqual(out.lx.masque, { idle_timeout: '5m' });
+  assert.deepEqual(out.lx.trusttunnel, { idle_timeout: '10m' });
+  assert.deepEqual(out.lx.wg, {
+    idle: {
+      suspend: '2m',
+      suspend_reachable: '5m',
+      teardown: '10m',
+      lazy_build: true,
+      build_max: 4,
+      build_overflow: 'evict_lru',
+    },
+    buffers: { read_datagram_count: 32, send_by_mtu: false },
+    connected_socket: true,
+  });
+
+  // DNS group server without dialer
+  const dnsGrp = out.dns.servers.find((s) => s.tag === 'dns-group');
+  assert.deepEqual(dnsGrp, {
+    type: 'group',
+    tag: 'dns-group',
+    servers: dnsTags,
+    mode: 'race',
+    error_ttl: '30s',
+    win_ttl: '5m',
+    hosts: ['dns-hosts'],
+  });
+
+  // TrustTunnel inbound
+  const ttIn = out.inbounds.find((i) => i.tag === 'tt-in');
+  assert.equal(ttIn.type, 'trusttunnel');
+  assert.deepEqual(ttIn.users, [{ username: 'alice', password: 'tt-in-secret' }]);
+  assert.equal(ttIn.quic_congestion_control, 'bbr');
+  assert.equal(ttIn.tls.certificate_path, '/etc/ssl/cert.pem');
+
+  // WireGuard AWG placed in endpoints[], NOT outbounds[]
+  assert.equal(out.outbounds.some((o) => o.tag === 'AWG-Node'), false);
+  const wgEp = out.endpoints.find((e) => e.tag === 'AWG-Node');
+  assert.ok(wgEp);
+  assert.equal(wgEp.jc, 4);
+  assert.equal(wgEp.h1, '100-200');
+  assert.equal(wgEp.h2, 2001);
+  assert.equal(wgEp.i1, '<b 0xc700000001><r 16>');
+  assert.equal(wgEp.header_protection_key, 'hp-secret-key');
+  assert.equal(wgEp.random_trailers, true);
+  assert.equal(wgEp.peers[0].address, '198.51.100.10');
+
+  // VLESS encryption + xhttp
+  const vlessOut = out.outbounds.find((o) => o.tag === 'VLESS-XHTTP');
+  assert.equal(vlessOut.encryption, 'mlkem768x25519plus.native.0rtt.pub');
+  assert.deepEqual(vlessOut.transport, {
+    type: 'xhttp',
+    mode: 'packet-up',
+    host: 'cdn.example.com',
+    path: '/xhttp',
+    x_padding_bytes: '100-300',
+    no_grpc_header: true,
+  });
+
+  // MASQUE, TrustTunnel, Impair, Chain, Balancer, Hold
+  const masqueOut = out.outbounds.find((o) => o.tag === 'CF-MASQUE');
+  assert.equal(masqueOut.profile, 'cloudflare');
+  assert.equal(masqueOut.ip, '172.16.0.2');
+  assert.equal(masqueOut.mtu, 1280);
+  const ttOut = out.outbounds.find((o) => o.tag === 'TT-Out');
+  assert.equal(ttOut.quic, true);
+  assert.equal(ttOut.health_check, true);
+  const impairOut = out.outbounds.find((o) => o.tag === 'Impair-Lab');
+  assert.equal('server' in impairOut, false);
+  assert.equal(impairOut.link_params.loss, 0.02);
+  assert.equal(impairOut.seed, 42);
+  const chainOut = out.outbounds.find((o) => o.tag === 'Dual-Hop');
+  assert.deepEqual(chainOut.outbounds, ['CF-MASQUE', 'VLESS-XHTTP']);
+  assert.deepEqual(chainOut.rewrite, { tls: { server_name: 'hop.example.com' } });
+  const balOut = out.outbounds.find((o) => o.tag === 'LX-Balancer');
+  assert.equal(balOut.mode, 'balancer');
+  assert.deepEqual(balOut.balancer, { pool: 2, pool_tolerance: 30, sticky_hash: ['process', 'domain'] });
+  const holdOut = out.outbounds.find((o) => o.tag === 'LX-Hold');
+  assert.equal(holdOut.tolerance, false);
+
+  // Published artifact validation accepts lx for singbox-lx, rejects lx-only for vanilla singbox, and still enforces 1.15 invariants
+  validatePublishedArtifact('singbox-lx', res.text);
+  validatePublishedArtifact('singbox-lx', JSON.stringify({ lx: { detour: false } }));
+  assert.throws(() => validatePublishedArtifact('singbox', JSON.stringify({ lx: { detour: false } })));
+  assert.throws(() => validatePublishedArtifact('singbox-lx', JSON.stringify({ outbounds: [{ type: 'block', tag: 'b' }] })));
+
+  // Vanilla singbox ignores lx block even if present on config
+  const vanillaRes = compile({ ...createPreset('singbox', 'simple'), lx: cfg.lx }, 'singbox', { mode: 'template' });
+  assert.deepEqual(vanillaRes.errors, []);
+  assert.equal('lx' in vanillaRes.config, false);
+});
+
+test('sing-box-lx validation catches chain cycles, MASQUE/TrustTunnel/AWG constraints, and lx.wg errors', () => {
+  const cfg = createPreset('singbox-lx', 'simple');
+  cfg.lx.wgReadDatagramCount = 256;
+  cfg.lx.wgIdleEnabled = true;
+  cfg.lx.wgIdleSuspend = '';
+  cfg.lx.wgIdleSuspendReachable = '5m';
+  cfg.dns.servers.push({ id: 'g-empty', tag: 'empty-grp', type: 'group', groupServers: [] });
+  cfg.groups.push(
+    { id: 'c1', name: 'CycleA', type: 'chain', members: ['CycleB', '🟢 DIRECT'] },
+    { id: 'c2', name: 'CycleB', type: 'chain', members: ['CycleA', '🟢 DIRECT'] },
+    { id: 'm1', name: 'BadMasque', type: 'masque', profile: 'standard', server: 'm.example', serverPort: 443, mtu: 200 },
+    { id: 't1', name: 'BadTT', type: 'trusttunnel', server: 't.example', serverPort: 443, username: 'u', password: '', quic: true, tlsUtlsFingerprint: 'chrome' },
+    { id: 'w1', name: 'BadAWG', type: 'wireguard', server: '198.51.100.1', serverPort: 51820, i1: '<r 8>', awgId: 'custom', awgIp: 'quic', headerProtectionKey: 'key', s1: 8, s2: 12, s3: 12, s4: 12 },
+  );
+  cfg.inbounds.push({
+    ...newSingboxInbound('trusttunnel', 1),
+    tag: 'bad-tt-in',
+    username: '',
+    password: '',
+  });
+  const res = compile(cfg, 'singbox-lx', { mode: 'template' });
+  const joined = res.errors.join('\n');
+  assert.match(joined, /read_datagram_count/);
+  assert.match(joined, /suspend_reachable/);
+  assert.match(joined, /empty-grp/);
+  assert.match(joined, /循环|cycle/i);
+  assert.match(joined, /BadMasque.*MTU|MTU/i);
+  assert.match(joined, /BadMasque.*uri|uri/i);
+  assert.match(joined, /BadTT.*uTLS|uTLS/i);
+  assert.match(joined, /BadTT.*password|密码/i);
+  assert.match(joined, /BadAWG.*i1/);
+  assert.match(joined, /BadAWG.*header_protection_key|s1/);
+  assert.match(joined, /bad-tt-in/);
+});
+
+test('sing-box-lx strips sensitive AWG/MASQUE/TrustTunnel/rewrite keys and validates legacy projects without singbox-lx', () => {
+  const project = newProject();
+  const lx = project.clients['singbox-lx'];
+  lx.groups.push(
+    { id: 'w1', name: 'AWG', type: 'wireguard', privateKey: 'priv-wg', preSharedKey: 'psk-wg', headerProtectionKey: 'hpk-wg', publicKey: 'pub-wg' },
+    { id: 'm1', name: 'Masque', type: 'masque', privateKey: 'priv-m', publicKey: 'pub-m' },
+    { id: 't1', name: 'TT', type: 'trusttunnel', username: 'u', password: 'pw' },
+    { id: 'c1', name: 'Ch', type: 'chain', members: ['AWG', 'TT'], rewrite: '{"password":"secret-rw"}' },
+  );
+  lx.inbounds.push({
+    ...newSingboxInbound('trusttunnel', 1),
+    tag: 'tt-in',
+    username: 'in-user',
+    password: 'in-pass',
+  });
+
+  const stripped = stripSecrets(project).clients['singbox-lx'];
+  const sWg = stripped.groups.find((g) => g.name === 'AWG');
+  assert.equal(sWg.privateKey, '');
+  assert.equal(sWg.preSharedKey, '');
+  assert.equal(sWg.headerProtectionKey, '');
+  assert.equal(sWg.publicKey, 'pub-wg');
+  assert.equal(stripped.groups.find((g) => g.name === 'Masque').privateKey, '');
+  assert.equal(stripped.groups.find((g) => g.name === 'TT').password, '');
+  assert.equal(stripped.groups.find((g) => g.name === 'Ch').rewrite, '');
+  assert.equal(stripped.inbounds.find((i) => i.tag === 'tt-in').password, '');
+
+  // Legacy project missing clients["singbox-lx"] and having defaultClient: "singbox-lx"
+  const legacy = JSON.parse(JSON.stringify(project));
+  delete legacy.clients['singbox-lx'];
+  legacy.preferences = { ...(legacy.preferences || {}), defaultClient: 'singbox-lx' };
+  const migrated = validateProject(legacy);
+  assert.ok(migrated.clients['singbox-lx']);
+  assert.ok(migrated.clients['singbox-lx'].lx);
+  assert.equal(migrated.preferences.defaultClient, 'singbox');
 });

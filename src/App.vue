@@ -1,10 +1,21 @@
 <script setup>
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { provideSubGraft, shouldShowBackendPrompt } from "@/stores";
 import { builtinBackendAddress, hasBuiltinBackend, parseBackendQueryParam } from "@/utils/api.js";
 import { APP_NAME, APP_VERSION_TAG } from "@/utils/app-info.js";
+import {
+  getConfigViewComponent,
+  getSettingsViewComponent,
+  isAppRouteLoaded,
+  preloadAppRoute,
+  preloadVersion,
+  scheduleStartupIdlePreload,
+  stopIdlePreload,
+  warmClientConfigIdle,
+} from "@/utils/preload.js";
 import { useDragSort } from "@/composables/use-drag-sort.js";
 import { useMobileChrome } from "@/composables/use-mobile-chrome.js";
+import UiButton from "@/components/ui/UiButton.vue";
 import UiScrollbar from "@/components/ui/UiScrollbar.vue";
 import AppTopbar from "@/components/layout/AppTopbar.vue";
 import AppSidebar from "@/components/layout/AppSidebar.vue";
@@ -13,18 +24,12 @@ import ValidationBanner from "@/components/subgraft/ValidationBanner.vue";
 import ModalHost from "@/components/modals/ModalHost.vue";
 import UiToast from "@/components/ui/UiToast.vue";
 
-const SettingsView = defineAsyncComponent(() => import("@/views/SettingsView.vue"));
-const GeneralView = defineAsyncComponent(() => import("@/views/config/GeneralView.vue"));
-const GroupsView = defineAsyncComponent(() => import("@/views/config/GroupsView.vue"));
-const RulesView = defineAsyncComponent(() => import("@/views/config/RulesView.vue"));
-const DnsView = defineAsyncComponent(() => import("@/views/config/DnsView.vue"));
-const InboundsView = defineAsyncComponent(() => import("@/views/config/InboundsView.vue"));
-const PanelView = defineAsyncComponent(() => import("@/views/config/PanelView.vue"));
-const MitmView = defineAsyncComponent(() => import("@/views/config/MitmView.vue"));
-const PreviewView = defineAsyncComponent(() => import("@/views/config/PreviewView.vue"));
-
 const store = provideSubGraft();
 const mainRef = ref(null);
+const routeLoadError = ref("");
+const showRouteLoading = ref(false);
+let routeLoadSeq = 0;
+let loadingIndicatorTimer = null;
 
 useDragSort((zone, from, to, meta) => {
   if (meta?.type === "add-row") {
@@ -39,20 +44,15 @@ useDragSort((zone, from, to, meta) => {
   }
 });
 
-const configComponents = {
-  general: GeneralView,
-  groups: GroupsView,
-  rules: RulesView,
-  dns: DnsView,
-  inbounds: InboundsView,
-  panel: PanelView,
-  mitm: MitmView,
-  preview: PreviewView,
-};
+const activeSettingsView = computed(() => {
+  void preloadVersion.value;
+  return getSettingsViewComponent();
+});
 
-const activeConfigView = computed(
-  () => configComponents[store.state.page] || GeneralView,
-);
+const activeConfigView = computed(() => {
+  void preloadVersion.value;
+  return getConfigViewComponent(store.state.page);
+});
 
 const isPreviewPage = computed(
   () => store.state.appView === "config" && store.state.page === "preview",
@@ -60,6 +60,62 @@ const isPreviewPage = computed(
 
 const configRouteKey = computed(
   () => `${store.state.page}:${store.state.project.client}`,
+);
+
+const isTargetReady = computed(() => {
+  void preloadVersion.value;
+  return isAppRouteLoaded(
+    store.state.appView,
+    store.state.page,
+    store.state.project.client,
+  );
+});
+
+function ensureActiveRouteLoaded() {
+  const appView = store.state.appView;
+  const page = store.state.page;
+  const client = store.state.project.client;
+  clearTimeout(loadingIndicatorTimer);
+  loadingIndicatorTimer = null;
+  routeLoadError.value = "";
+  showRouteLoading.value = false;
+  const seq = ++routeLoadSeq;
+
+  if (isAppRouteLoaded(appView, page, client)) return;
+
+  loadingIndicatorTimer = setTimeout(() => {
+    loadingIndicatorTimer = null;
+    if (seq === routeLoadSeq && !isTargetReady.value && !routeLoadError.value) {
+      showRouteLoading.value = true;
+    }
+  }, 140);
+
+  void preloadAppRoute(appView, page, client)
+    .then(() => {
+      if (seq !== routeLoadSeq) return;
+      clearTimeout(loadingIndicatorTimer);
+      loadingIndicatorTimer = null;
+      showRouteLoading.value = false;
+    })
+    .catch((err) => {
+      if (seq !== routeLoadSeq) return;
+      clearTimeout(loadingIndicatorTimer);
+      loadingIndicatorTimer = null;
+      showRouteLoading.value = false;
+      routeLoadError.value =
+        err?.message ||
+        store.t("页面加载失败，请检查网络后重试。", "Failed to load view. Check your connection and retry.");
+    });
+}
+
+function retryRouteLoad() {
+  ensureActiveRouteLoaded();
+}
+
+watch(
+  () => [store.state.appView, store.state.page, store.state.project.client],
+  ensureActiveRouteLoaded,
+  { immediate: true },
 );
 
 const mobileChrome = useMobileChrome({
@@ -80,6 +136,7 @@ watch(
 );
 
 let stopWorkspaceSync = null;
+let stopIdleWarmWatch = null;
 
 const systemTheme =
   typeof matchMedia === "function"
@@ -98,7 +155,22 @@ const confirmBeforeUnload = (event) => {
 onMounted(() => {
   store.applyTheme();
   store.applyLocale();
-  void store.hydrateInitialPreset(store.state.project.client);
+  const initialHydration = store.hydrateInitialPreset(store.state.project.client);
+  scheduleStartupIdlePreload({
+    appView: store.state.appView,
+    page: store.state.page,
+    client: store.state.project.client,
+    afterPromise: initialHydration,
+  });
+  stopIdleWarmWatch = watch(
+    () => [store.state.appView, store.state.project.client],
+    ([nextView, nextClient]) => {
+      warmClientConfigIdle(nextClient, {
+        activePage: nextView === "config" ? store.state.page : "",
+        includeHeavy: nextView === "config",
+      });
+    },
+  );
   const queryBackend = parseBackendQueryParam();
   const activeBackendOrigin =
     store.state.project.backend || (hasBuiltinBackend ? builtinBackendAddress : "");
@@ -137,6 +209,12 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  routeLoadSeq += 1;
+  clearTimeout(loadingIndicatorTimer);
+  loadingIndicatorTimer = null;
+  stopIdlePreload();
+  stopIdleWarmWatch?.();
+  stopIdleWarmWatch = null;
   stopWorkspaceSync?.();
   stopWorkspaceSync = null;
   systemTheme?.removeEventListener("change", syncTheme);
@@ -188,14 +266,14 @@ onBeforeUnmount(() => {
           </KeepAlive>
 
           <div
-            v-if="store.state.appView === 'settings'"
+            v-if="store.state.appView === 'settings' && isTargetReady"
             class="animate-subgraft-view"
           >
-            <SettingsView />
+            <component :is="activeSettingsView" />
           </div>
 
           <div
-            v-else-if="store.state.appView === 'config'"
+            v-else-if="store.state.appView === 'config' && isTargetReady"
             :key="configRouteKey"
             :class="[
               'animate-subgraft-view',
@@ -205,10 +283,30 @@ onBeforeUnmount(() => {
             <ValidationBanner />
             <component :is="activeConfigView" />
           </div>
+
+          <div
+            v-else-if="routeLoadError"
+            role="alert"
+            class="animate-subgraft-view flex min-h-48 flex-col items-center justify-center gap-3 py-12 text-center"
+          >
+            <p class="max-w-sm text-sm text-muted">{{ routeLoadError }}</p>
+            <UiButton size="sm" variant="soft-primary" @click="retryRouteLoad()">
+              {{ store.t("重试加载", "Retry") }}
+            </UiButton>
+          </div>
+
+          <div
+            v-else-if="showRouteLoading"
+            role="status"
+            aria-live="polite"
+            class="animate-subgraft-view flex min-h-48 items-center justify-center py-12 text-sm text-muted"
+          >
+            {{ store.t("正在加载页面…", "Loading view…") }}
+          </div>
           </main>
           <UiScrollbar
             :target="mainRef"
-            :watch-key="`${store.state.appView}:${configRouteKey}:${store.state.tabVersion}`"
+            :watch-key="`${store.state.appView}:${configRouteKey}:${store.state.tabVersion}:${isTargetReady}`"
           />
         </div>
       </div>

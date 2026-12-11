@@ -3,7 +3,13 @@ import GroupSubscriptionsEditor from "@/components/subgraft/GroupSubscriptionsEd
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
-import { SUBSCRIPTION_ALL_ID, SUBSCRIPTION_MANUAL_ID, isEntryEnabled, newXrayFinalRule } from "@/shared/model.js";
+import {
+  SUBSCRIPTION_ALL_ID,
+  SUBSCRIPTION_MANUAL_ID,
+  isEntryEnabled,
+  newXrayFinalRule,
+  nodeSubscriptionIds,
+} from "@/shared/model.js";
 import { withAddRow } from "@/utils/format-label.js";
 import SectionHeader from "@/components/subgraft/SectionHeader.vue";
 import UiTabs from "@/components/ui/UiTabs.vue";
@@ -19,6 +25,7 @@ import UiEntryCard from "@/components/ui/UiEntryCard.vue";
 import UiEntryList from "@/components/ui/UiEntryList.vue";
 import UiAddRow from "@/components/ui/UiAddRow.vue";
 import NativeExtensionsPanel from "@/components/subgraft/NativeExtensionsPanel.vue";
+import XrayOutboundNodeCard from "./XrayOutboundNodeCard.vue";
 
 const store = useSubGraft();
 const { t } = useI18n();
@@ -28,18 +35,6 @@ const nodes = computed(() => c.value.nodes || []);
 
 function updateOutbound(key, value) {
   (c.value.outbound ??= {})[key] = value;
-}
-
-const nodeKeys = new WeakMap();
-let nextNodeKey = 1;
-function nodeKey(node) {
-  if (!node || typeof node !== "object") return String(node);
-  let id = nodeKeys.get(node);
-  if (!id) {
-    id = `xnode-${nextNodeKey++}`;
-    nodeKeys.set(node, id);
-  }
-  return id;
 }
 
 const activeTab = computed({
@@ -99,37 +94,33 @@ const balancerEntries = computed(() =>
   ),
 );
 
-function formatHostPort(address, port) {
-  const host = String(address || "").trim();
-  if (!host) return "";
-  if (!port) return host;
-  return host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
-}
-
-function nodeEndpoint(node) {
-  const s = node?.settings;
-  if (!s || typeof s !== "object") return "";
-  if (node.protocol === "wireguard" || s.peers?.[0]?.endpoint) {
-    return String(s.peers?.[0]?.endpoint || "").trim();
-  }
-  if (typeof s.address === "string" && s.address.trim()) {
-    return formatHostPort(s.address, s.port);
-  }
-  const target = s.vnext?.[0] || s.servers?.[0];
-  if (target?.address) {
-    return formatHostPort(target.address, target.port);
-  }
-  return "";
-}
-
-function nodeSummary(node) {
-  const addr = nodeEndpoint(node);
-  const net = node.streamSettings?.network;
-  const sec = node.streamSettings?.security;
-  return [node.protocol, addr, net, sec && sec !== "none" ? sec : ""]
-    .filter(Boolean)
-    .join(" · ");
-}
+const nodeAddPos = computed(() =>
+  store.addPosition("nodes", nodes.value.length, 0),
+);
+const allNodeTags = computed(() =>
+  nodes.value.map((n) => String(n?.tag || "").trim()).filter(Boolean),
+);
+const nodeEntries = computed(() => {
+  let defaultProxyAssigned = false;
+  return withAddRow(nodes.value, nodeAddPos.value, (node) => store.nodeUiKey(node)).map(
+    (entry) => {
+      if (entry.isAdd) return entry;
+      const enabled = isEntryEnabled(c.value, "nodes", entry.item, entry.idx);
+      const isDefaultProxy = enabled && !defaultProxyAssigned;
+      if (isDefaultProxy) defaultProxyAssigned = true;
+      const sourceNames = nodeSubscriptionIds(entry.item)
+        .filter((id) => id !== SUBSCRIPTION_MANUAL_ID)
+        .map((id) => subNameMap.value.get(id))
+        .filter(Boolean);
+      return {
+        ...entry,
+        enabled,
+        isDefaultProxy,
+        sourceNames,
+      };
+    },
+  );
+});
 
 const finalRules = computed(() => o.value.finalRules || []);
 
@@ -159,12 +150,6 @@ function addFinalRule() {
 
 function deleteFinalRule(idx) {
   c.value.outbound?.finalRules?.splice(idx, 1);
-  store.save({ markCustom: true });
-}
-
-function deleteXrayNode(index) {
-  c.value.nodes?.splice(index, 1);
-  store.clearClientManualText("xray");
   store.save({ markCustom: true });
 }
 </script>
@@ -286,54 +271,42 @@ function deleteXrayNode(index) {
 
       <!-- Outbounds tab -->
       <div v-else key="outbounds" class="space-y-3.5">
-        <UiPanel :title="t(`代理出站节点 · ${nodes.length}`, `Proxy Outbounds · ${nodes.length}`)" raw-title>
-          <div>
-            <UiEntryList
-              tag="ul"
-              :class="[
-                'm-0 list-none p-0',
-                nodes.length ? 'subgraft-subcard rounded-lg' : '',
-              ]"
-            >
-              <li
-                v-for="(node, idx) in nodes"
-                :key="nodeKey(node)"
-                :class="[
-                  'flex items-center gap-3 px-3 py-2',
-                  idx > 0 ? 'border-t border-line-subtle' : '',
-                ]"
-              >
-                <UiIcon name="network" :size="15" class="text-accent" />
-                <div class="min-w-0 flex-1">
-                  <strong class="block truncate text-sm font-medium text-ink-strong">
-                    {{ node.tag || t("未命名出站", "Unnamed Outbound") }}
-                  </strong>
-                  <small class="block truncate font-mono text-xs text-muted">
-                    {{ nodeSummary(node) }}
-                  </small>
-                </div>
-                <UiButton
-                  variant="danger"
-                  size="xs"
-                  icon-only
-                  :title="t('删除出站', 'Delete outbound')"
-                  :aria-label="t('删除出站', 'Delete outbound')"
-                  @click="deleteXrayNode(idx)"
-                >
-                  <UiIcon name="trash" :size="14" />
-                </UiButton>
-              </li>
+        <UiPanel
+          :title="t(`代理出站节点 · ${nodes.length}`, `Proxy Outbounds · ${nodes.length}`)"
+          raw-title
+          :note="t('首个启用的代理出站将作为 Xray 默认出站（PROXY），拖动条目可调整顺序，点击条目可展开编辑。', 'The first enabled proxy outbound is used as Xray\'s default outbound (PROXY). Drag entries to reorder and click to expand and edit.')"
+          list
+        >
+          <div class="flex flex-col gap-2">
+            <UiEntryList class="flex flex-col gap-2">
+              <template v-for="entry in nodeEntries" :key="entry.key">
+                <UiAddRow
+                  v-if="entry.isAdd"
+                  sort-zone="nodes"
+                  :add-index="nodeAddPos"
+                  :aria-label="t('在此添加代理出站', 'Add proxy outbound here')"
+                  @add="store.addXrayNode(nodeAddPos)"
+                />
+
+                <XrayOutboundNodeCard
+                  v-else
+                  :node="entry.item"
+                  :index="entry.idx"
+                  :item-id="entry.key"
+                  :enabled="entry.enabled"
+                  :is-default-proxy="entry.isDefaultProxy"
+                  :source-names="entry.sourceNames"
+                  :all-node-tags="allNodeTags"
+                />
+              </template>
             </UiEntryList>
-            <Transition name="subgraft-fade" mode="out-in">
-              <p v-if="nodes.length" key="hint" class="mt-2.5 text-xs text-muted">
-                {{ t('首个代理出站将作为 Xray 默认出站（PROXY）。可在「订阅发布」刷新订阅，或点击右上角导入原生 JSON 出站。', 'The first proxy outbound is used as Xray\'s default outbound (PROXY). Refresh subscriptions in Publish, or click Import Outbounds in the top-right corner to paste native JSON.') }}
-              </p>
+
+            <Transition name="subgraft-fade">
               <div
-                v-else
-                key="empty"
-                class="subgraft-subcard rounded-lg border-dashed py-8 text-center text-xs text-muted"
+                v-if="!nodes.length"
+                class="subgraft-empty"
               >
-                {{ t('尚无代理出站节点。可在「订阅发布」添加订阅自动转换，或点击右上角「导入出站」粘贴原生 Xray JSON。', 'No proxy outbound nodes yet. Add a subscription in Publish for automatic conversion, or click "Import Outbounds" in the top-right corner to paste native Xray JSON.') }}
+                {{ t('尚无代理出站节点。点击上方「在此添加」手动创建，在「订阅发布」添加订阅自动转换，或点击右上角「导入出站」粘贴节点链接或原生 Xray JSON。', 'No proxy outbound nodes yet. Click "Add here" above to create one, add a subscription in Publish, or click "Import Outbounds" in the top-right corner to paste links or native Xray JSON.') }}
               </div>
             </Transition>
           </div>

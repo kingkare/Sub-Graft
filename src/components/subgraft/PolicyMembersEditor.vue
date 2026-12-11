@@ -4,6 +4,7 @@ import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import {
   excludesSubscriptionNodes,
+  isSingboxClient,
   lines,
   onlyManualNodes,
   usesRemoteSubscriptions,
@@ -18,6 +19,7 @@ import UiTagListEditor from "@/components/ui/UiTagListEditor.vue";
 const props = defineProps({
   group: { type: Object, required: true },
   groupIndex: { type: Number, required: true },
+  label: { type: String, default: "" },
 });
 
 const store = useSubGraft();
@@ -26,6 +28,7 @@ const search = ref("");
 const searchId = useId();
 
 const client = computed(() => store.state.project.client);
+const isSingbox = computed(() => isSingboxClient(client.value));
 const groupKey = computed(() => String(props.group.id ?? props.groupIndex));
 const sortZone = computed(() => `group-members:${groupKey.value}`);
 const members = computed(() => props.group.members || []);
@@ -47,7 +50,7 @@ const memberSet = computed(() => new Set(members.value));
 
 const hasSingboxDirectGroup = computed(
   () =>
-    client.value === "singbox" &&
+    isSingbox.value &&
     (store.cfg.value.groups || []).some(
       (g, idx) =>
         String(g.id ?? idx) !== groupKey.value &&
@@ -58,7 +61,7 @@ const hasSingboxDirectGroup = computed(
 );
 
 const builtinPolicies = computed(() => {
-  if (client.value === "singbox") {
+  if (isSingbox.value) {
     return hasSingboxDirectGroup.value ? [] : ["DIRECT"];
   }
   return !isObjectConfig(client.value) ? ["DIRECT", "REJECT", "PROXY"] : ["DIRECT", "REJECT"];
@@ -99,7 +102,7 @@ const validSet = computed(
   () =>
     new Set([
       ...builtinPolicies.value,
-      ...(client.value === "singbox" ? ["DIRECT"] : []),
+      ...(isSingbox.value ? ["DIRECT"] : []),
       ...otherGroups.value,
       ...nodeNames.value,
     ]),
@@ -138,7 +141,7 @@ const emptyLabel = computed(() =>
 );
 
 const placeholderText = computed(() =>
-  client.value === "singbox"
+  isSingbox.value
     ? t(
         "每行一个成员（DIRECT、策略组或节点名称；sing-box 1.13+ 不支持 REJECT）",
         "One member per line (DIRECT, policy group, or node name; REJECT is not supported in sing-box 1.13+)",
@@ -187,7 +190,7 @@ function editMembers(next) {
 
 <template>
   <UiTagListEditor
-    :label="t('额外成员', 'Additional Members')"
+    :label="label || t('额外成员', 'Additional Members')"
     :items="memberItems"
     :sort-zone="sortZone"
     :empty-label="emptyLabel"
@@ -256,7 +259,7 @@ function editMembers(next) {
               <!-- Other policy groups / outbounds -->
               <template v-if="filteredGroups.length">
                 <div class="subgraft-menu-heading">
-                  {{ client === "singbox" ? t("其他出站与策略组", "Other Outbounds & Groups") : t("其他策略组", "Other Policy Groups") }}
+                  {{ isSingbox ? t("其他出站与策略组", "Other Outbounds & Groups") : t("其他策略组", "Other Policy Groups") }}
                 </div>
                 <button
                   v-for="name in filteredGroups"

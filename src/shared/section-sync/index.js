@@ -1,6 +1,6 @@
 import YAML from "yaml";
 import { getLocale } from "../i18n.js";
-import { excludesSubscriptionNodes, isEntryEnabled, usesRemoteSubscriptions } from "../model.js";
+import { excludesSubscriptionNodes, isEntryEnabled, isSingboxClient, isSingboxLx, usesRemoteSubscriptions } from "../model.js";
 import {
   configSectionHasKey,
   isObjectConfig,
@@ -61,13 +61,13 @@ function extractExtraNodes(client, baselineParsed, currentConfig) {
   const extra = new Set();
   if (!baselineParsed || typeof baselineParsed !== "object") return extra;
   const localNodes = new Set((currentConfig.nodes || []).map((n) => n.tag || n.name).filter(Boolean));
-  if (client === "singbox") {
+  if (isSingboxClient(client)) {
     const knownGroups = new Set(
       (currentConfig.groups || []).flatMap((g) => [g.name, g.nativeTag].filter(Boolean)),
     );
     for (const o of [...(baselineParsed.outbounds || []), ...(baselineParsed.endpoints || [])]) {
       if (!o || typeof o !== "object" || !o.tag) continue;
-      if (["selector", "urltest", "direct", "block", "dns"].includes(o.type)) continue;
+      if (["selector", "urltest", "direct", "block", "dns", "chain"].includes(o.type)) continue;
       if (!knownGroups.has(o.tag) && !localNodes.has(o.tag)) extra.add(String(o.tag));
     }
     return extra;
@@ -97,7 +97,7 @@ function extractBaselineGroupNames(client, baselineParsed) {
     if (!Array.isArray(baselineParsed["proxy-groups"])) return null;
     return new Set(baselineParsed["proxy-groups"].map((g) => g?.name).filter(Boolean));
   }
-  if (client === "singbox") {
+  if (isSingboxClient(client)) {
     if (!Array.isArray(baselineParsed.outbounds)) return null;
     return new Set(baselineParsed.outbounds.map((o) => o?.tag).filter(Boolean));
   }
@@ -128,7 +128,7 @@ function normalizeGroupsForCompare(client, slice, extraNodeNames, omittedGroupNa
   if (!slice || typeof slice !== "object") return slice;
   const ignore = new Set([...(extraNodeNames || []), ...(omittedGroupNames || [])]);
   if (!ignore.size) return slice;
-  if (client === "singbox" && (Array.isArray(slice.outbounds) || Array.isArray(slice.endpoints))) {
+  if (isSingboxClient(client) && (Array.isArray(slice.outbounds) || Array.isArray(slice.endpoints))) {
     const placeholders = new Set(["PROXY"]);
     const nextSlice = { ...slice };
     if (Array.isArray(slice.outbounds)) {
@@ -233,7 +233,7 @@ function normalizeCommaSpacingLine(line) {
 
 function normalizeSectionForCompare(client, sec, value) {
   if (!value || typeof value !== "object") return value;
-  if (client === "singbox") {
+  if (isSingboxClient(client)) {
     if (sec === "rules" && value.route && Array.isArray(value.route.rules)) {
       return {
         ...value,
@@ -271,7 +271,8 @@ function normalizeSectionForCompare(client, sec, value) {
 
 function syncOneSection(client, sec, parsed, next, remoteSubscriptions, groupOptions, compiledBalancers) {
   if (client === "clash") syncClash(sec, parsed, next, remoteSubscriptions, groupOptions);
-  else if (client === "singbox") syncSingbox(sec, parsed, next, groupOptions);
+  else if (isSingboxClient(client))
+    syncSingbox(sec, parsed, next, { ...(groupOptions || {}), isLx: isSingboxLx(client) });
   else if (client === "xray") syncXray(sec, parsed, next, compiledBalancers, groupOptions);
   else syncIni(client, sec, parsed, next, remoteSubscriptions, groupOptions);
 }
@@ -368,7 +369,7 @@ export function syncSectionToConfig(
     const probeMode =
       explicitMode === "template"
         ? "template"
-        : client === "singbox" && !next.nodes?.length && extraNodeNames.size > 0
+        : isSingboxClient(client) && !next.nodes?.length && extraNodeNames.size > 0
           ? "template"
           : explicitMode || (next.nodes?.length || effectiveRemote.length || excludesSubscriptionNodes(client, next) ? "full" : "template");
     try {

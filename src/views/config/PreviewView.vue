@@ -2,12 +2,16 @@
 import { computed, ref } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
-import { CLIENTS, supportsRemoteSubscriptions } from "@/shared/model.js";
+import {
+  CLIENTS,
+  supportsOptionalSubscriptionNodes,
+  supportsRemoteSubscriptions,
+} from "@/shared/model.js";
+import { preloadHeavyEditorModules, preloadModal } from "@/utils/preload.js";
 import SectionHeader from "@/components/subgraft/SectionHeader.vue";
 import UiSegmented from "@/components/ui/UiSegmented.vue";
 import UiButton from "@/components/ui/UiButton.vue";
 import UiIcon from "@/components/ui/UiIcon.vue";
-import UiSwitch from "@/components/ui/UiSwitch.vue";
 import CodeEditor from "@/components/subgraft/CodeEditor.vue";
 import UiScrollbar from "@/components/ui/UiScrollbar.vue";
 
@@ -17,7 +21,21 @@ const diagListRef = ref(null);
 
 const clientMeta = computed(() => CLIENTS[store.state.project.client]);
 const supportsRemote = computed(() => supportsRemoteSubscriptions(store.state.project.client));
+const supportsOptionalSubNodes = computed(() =>
+  supportsOptionalSubscriptionNodes(store.state.project.client),
+);
 const inlineNodes = computed(() => Boolean(store.cfg.value?.inlineNodes));
+const includeSubscriptionNodes = computed(() => !store.cfg.value?.excludeSubscriptionNodes);
+
+const remoteModeOptions = computed(() => [
+  ["remote", t("远程订阅链接", "Remote Subscription")],
+  ["inline", t("内嵌节点", "Inline Nodes")],
+]);
+
+const optionalSubNodesOptions = computed(() => [
+  ["manual", t("仅含手动节点", "Manual Nodes Only")],
+  ["all", t("包含订阅节点", "Include Subscription Nodes")],
+]);
 
 const previewModeOptions = computed(() => [
   ["template", t("模板预览", "Template Preview")],
@@ -39,6 +57,20 @@ function toggleInlineNodes(value) {
     store.state.compileResult = null;
   }
   store.setInlineNodes(value);
+  if (hasSubs && !wasFull) {
+    void store.generatePreview("full", false);
+  }
+}
+
+function toggleIncludeSubscriptionNodes(include) {
+  const nextExclude = !include;
+  if (Boolean(store.cfg.value?.excludeSubscriptionNodes) === nextExclude) return;
+  const wasFull = previewMode.value === "full";
+  const hasSubs = store.state.project.subscriptions.some((s) => s.url);
+  if (hasSubs && !wasFull) {
+    store.state.compileResult = null;
+  }
+  store.setExcludeSubscriptionNodes(nextExclude);
   if (hasSubs && !wasFull) {
     void store.generatePreview("full", false);
   }
@@ -72,6 +104,15 @@ function openEditModal() {
       `${clientMeta.value.name}.${clientMeta.value.ext} · Edit Config`,
     ),
   );
+}
+
+function prefetchEditModal() {
+  void preloadModal("preview-edit").catch(() => {});
+  void preloadHeavyEditorModules();
+}
+
+function prefetchExportModal() {
+  void preloadModal("export").catch(() => {});
 }
 
 async function onCopy() {
@@ -114,6 +155,9 @@ function onDownload() {
         <UiButton
           variant="primary"
           size="sm"
+          @pointerenter="prefetchExportModal"
+          @focusin="prefetchExportModal"
+          @pointerdown="prefetchExportModal"
           @click="store.openModal('export', t('导出配置', 'Export Config'))"
         >
           {{ t('导出配置', 'Export Config') }}
@@ -143,23 +187,42 @@ function onDownload() {
           </span>
         </h2>
 
-        <div class="flex flex-none items-center gap-1.5">
+        <div class="flex min-h-[calc(1.75rem+6px)] flex-none flex-wrap items-center gap-1.5">
           <div
             v-if="supportsRemote"
-            class="mr-1 flex items-center gap-1.5 text-xs text-muted"
-            :title="t('关闭时写入远程订阅链接；开启时内嵌全部订阅节点', 'Off: write remote subscription links; On: embed all subscription nodes inline')"
+            key="preview-remote"
+            class="mr-1 flex items-center"
+            :title="t('远程订阅链接：写入订阅地址；内嵌节点：将全部订阅节点写入配置', 'Remote Subscription: embeds subscription links. Inline Nodes: embeds all subscription nodes inline.')"
           >
-            <span class="select-none">{{ t('内嵌节点', 'Inline Nodes') }}</span>
-            <UiSwitch
-              :model-value="inlineNodes"
-              :label="t('内嵌节点', 'Inline Nodes')"
-              @update:model-value="toggleInlineNodes"
+            <UiSegmented
+              compact
+              :model-value="inlineNodes ? 'inline' : 'remote'"
+              :options="remoteModeOptions"
+              :label="t('节点分发方式', 'Node delivery mode')"
+              @update:model-value="toggleInlineNodes($event === 'inline')"
+            />
+          </div>
+          <div
+            v-else-if="supportsOptionalSubNodes"
+            key="preview-optional-sub"
+            class="mr-1 flex items-center"
+            :title="t('仅含手动节点：仅内嵌手动导入节点；包含订阅节点：同时内嵌订阅与手动节点', 'Manual Nodes Only: embeds manual nodes only. Include Subscription Nodes: embeds subscription and manual nodes.')"
+          >
+            <UiSegmented
+              compact
+              :model-value="includeSubscriptionNodes ? 'all' : 'manual'"
+              :options="optionalSubNodesOptions"
+              :label="t('订阅节点模式', 'Subscription node mode')"
+              @update:model-value="toggleIncludeSubscriptionNodes($event === 'all')"
             />
           </div>
           <UiButton
             variant="ghost"
             size="xs"
             :disabled="!canEdit"
+            @pointerenter="prefetchEditModal"
+            @focusin="prefetchEditModal"
+            @pointerdown="prefetchEditModal"
             @click="openEditModal"
           >
             <UiIcon name="edit" :size="13" />

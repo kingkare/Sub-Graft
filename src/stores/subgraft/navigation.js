@@ -1,5 +1,5 @@
 import { resolveLocale } from "../../shared/i18n.js";
-import { CLIENTS } from "../../shared/model.js";
+import { CLIENTS, isSingboxClient } from "../../shared/model.js";
 import { availableNavItems } from "../../utils/nav.js";
 import { saveNavState } from "./state.js";
 
@@ -50,6 +50,7 @@ export function createNavigationController({ state, locale, getHandlers }) {
     if (!CLIENTS[id] || state.project.client === id) return;
     const handlers = getHandlers();
     state.project.client = id;
+    if (isSingboxClient(id)) state.lastSingboxVariant = id;
     state.sectionEditMode = false;
     if (!availableNavItems(state.project, currentLocale()).some(([navId]) => navId === state.page)) {
       state.page = "general";
@@ -60,7 +61,7 @@ export function createNavigationController({ state, locale, getHandlers }) {
     state.previewEdited = false;
     state.previewVerified = "";
     handlers.resetCompileTimer();
-    const nextRepoId = id === "singbox" ? "sing" : "meta";
+    const nextRepoId = isSingboxClient(id) ? "sing" : "meta";
     if (state.repoId !== nextRepoId) {
       state.repoId = nextRepoId;
       handlers.resetRepo?.();
@@ -70,6 +71,18 @@ export function createNavigationController({ state, locale, getHandlers }) {
     saveNavState(state);
     if (!deferSave) handlers.save({ switchingClient: true });
     void handlers.hydrateInitialPreset?.(id);
+  }
+
+  function switchUiClient(uiId, opts) {
+    if (uiId === "singbox") {
+      if (isSingboxClient(state.project.client)) return;
+      const target = isSingboxClient(state.lastSingboxVariant)
+        ? state.lastSingboxVariant
+        : "singbox";
+      switchClient(target, opts);
+      return;
+    }
+    switchClient(uiId, opts);
   }
 
   function jumpToValidationSection(target) {
@@ -86,6 +99,7 @@ export function createNavigationController({ state, locale, getHandlers }) {
     closeModal,
     navigate,
     switchClient,
+    switchUiClient,
     jumpToValidationSection,
   };
 }

@@ -7,6 +7,8 @@ import {
   SINGBOX_GROUP_TYPES,
   SINGBOX_ROUTE_ACTIONS,
   excludesSubscriptionNodes,
+  isSingboxClient,
+  isSingboxLx,
   lines,
   splitLines,
   compatible,
@@ -17,6 +19,7 @@ import {
 } from "../model.js";
 import { isRestrictedHost } from "../ip-policy.js";
 import { isObjectConfig } from "../section-meta.js";
+import { XRAY_NON_PROXY_PROTOCOLS } from "../xray.js";
 import {
   SINGBOX_REMOVED_OUTBOUND_TYPES,
   SINGBOX_SERVERLESS_DNS_TYPES,
@@ -75,7 +78,7 @@ function isValidPortSpec(val, { allowColonAndOpenEnded = false } = {}) {
 function collectGroupTags(c, client, addError, locale = getLocale()) {
   const groupTags = [];
   for (const g of c.groups) {
-    if (client === "singbox" && g.type === "custom") {
+    if (isSingboxClient(client) && g.type === "custom") {
       try {
         const parsed = parseJsonc(String(g.values || "").trim(), locale);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -123,6 +126,28 @@ function isValidXrayPortSpec(value) {
 }
 
 function validateXray(c, balancerTags, addError, addWarning, locale = getLocale()) {
+  for (const node of c.nodes || []) {
+    const tag = String(node?.tag || "").trim();
+    const proto = String(node?.protocol || "").trim();
+    if (!tag) {
+      addError("groups", tx("Xray 代理出站标签不能为空", "Xray proxy outbound tag cannot be empty", locale));
+    } else if (["DIRECT", "REJECT", "dns-out"].includes(tag)) {
+      addError(
+        "groups",
+        tx("DIRECT / REJECT / dns-out 是保留出站标签", "DIRECT, REJECT, and dns-out are reserved outbound tags", locale),
+      );
+    }
+    if (!proto || XRAY_NON_PROXY_PROTOCOLS.has(proto)) {
+      addError(
+        "groups",
+        tx(
+          "Xray 代理出站必须指定有效的代理协议",
+          "Xray proxy outbounds must specify a valid proxy protocol",
+          locale,
+        ),
+      );
+    }
+  }
   if (
     balancerTags.some((x) => !x) ||
     new Set(balancerTags).size !== balancerTags.length
@@ -433,16 +458,19 @@ function validateNodeFilters(group, label, addError, locale = getLocale()) {
 }
 
 function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteSubscriptions }, addError, addWarning = () => {}, locale = getLocale()) {
+  const isSb = isSingboxClient(client);
+  const isLx = isSingboxLx(client);
   const isGroupEntry = (g) =>
-    client !== "singbox" || SINGBOX_GROUP_TYPES.has(g.type);
+    !isSb || SINGBOX_GROUP_TYPES.has(g.type);
 
   for (const g of c.groups) {
     if (!isGroupEntry(g)) {
       let extraObj = null;
       if (
-        client === "singbox" &&
+        isSb &&
         g.type !== "custom" &&
         g.type !== "direct" &&
+        g.type !== "chain" &&
         String(g.values || "").trim()
       ) {
         try {
@@ -470,7 +498,222 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
           );
         }
       }
-      if (client === "singbox" && g.type === "hysteria2") {
+      if (isLx && g.type === "chain") {
+        const label = g.name || "chain";
+        const hops = (g.members || []).filter(Boolean);
+        if (hops.length < 2) {
+          addError(
+            "groups",
+            tx(
+              "代理链 " + label + " 至少需要 2 个出站/策略组作为链路节点",
+              'Proxy chain "' + label + '" requires at least 2 outbounds or groups',
+              locale,
+            ),
+          );
+        }
+        if (new Set(hops).size !== hops.length) {
+          addError(
+            "groups",
+            tx(
+              "代理链 " + label + " 不能包含重复的链路成员",
+              'Proxy chain "' + label + '" cannot contain duplicate hops',
+              locale,
+            ),
+          );
+        }
+        for (const hop of hops) {
+          if (hop === "REJECT") {
+            addError(
+              "groups",
+              tx(
+                "代理链 " + label + " 不能包含 REJECT 成员",
+                'Proxy chain "' + label + '" cannot include REJECT',
+                locale,
+              ),
+            );
+          } else if (hop === g.name) {
+            addError(
+              "groups",
+              tx(
+                "代理链 " + label + " 不能引用自身",
+                'Proxy chain "' + label + '" cannot reference itself',
+                locale,
+              ),
+            );
+          } else if (!outboundNameSet.has(hop) && !nodeNameSet.has(hop)) {
+            addError(
+              "groups",
+              tx(
+                "代理链 " + label + " 的成员不存在：" + hop,
+                'Proxy chain "' + label + '" references a missing member: ' + hop,
+                locale,
+              ),
+            );
+          }
+        }
+        if (String(g.rewrite || "").trim()) {
+          try {
+            const parsedRewrite = parseJsonc(String(g.rewrite).trim(), locale);
+            if (!parsedRewrite || typeof parsedRewrite !== "object" || Array.isArray(parsedRewrite)) {
+              addError(
+                "groups",
+                tx(
+                  "代理链 " + label + " 的 rewrite 须为 JSON 对象",
+                  'Proxy chain "' + label + '" rewrite must be a JSON object',
+                  locale,
+                ),
+              );
+            } else if (
+              Object.values(parsedRewrite).some(
+                (patch) => patch && typeof patch === "object" && "detour" in patch,
+              )
+            ) {
+              addError(
+                "groups",
+                tx(
+                  "代理链 " + label + " 的 rewrite 不能修改 detour 字段",
+                  'Proxy chain "' + label + '" rewrite cannot modify detour',
+                  locale,
+                ),
+              );
+            }
+          } catch (err) {
+            addError(
+              "groups",
+              tx(
+                "代理链 " + label + " 的 rewrite JSON 无效：" + err.message,
+                'Invalid rewrite JSON for proxy chain "' + label + '": ' + err.message,
+                locale,
+              ),
+            );
+          }
+        }
+        continue;
+      }
+      if (isLx && g.type === "masque") {
+        const label = g.name || "masque";
+        const profile = String(g.profile || extraObj?.profile || "cloudflare").trim();
+        const ip = String(g.ip || extraObj?.ip || "").trim();
+        const ipv6 = String(g.ipv6 || extraObj?.ipv6 || "").trim();
+        const uri = String(g.uri || extraObj?.uri || "").trim();
+        const mtu = optInt(g.mtu ?? extraObj?.mtu);
+        if (!ip && !ipv6) {
+          addError(
+            "groups",
+            tx(
+              "MASQUE 出站 " + label + " 至少填写一个隧道地址（ip 或 ipv6）",
+              'MASQUE outbound "' + label + '" requires at least one tunnel address (ip or ipv6)',
+              locale,
+            ),
+          );
+        }
+        if (profile === "standard" && !uri) {
+          addError(
+            "groups",
+            tx(
+              "MASQUE 出站 " + label + " 在 standard 模式下必须填写 uri",
+              'MASQUE outbound "' + label + '" requires uri when profile is "standard"',
+              locale,
+            ),
+          );
+        }
+        if (mtu !== undefined && (mtu < 576 || mtu > 16000)) {
+          addError(
+            "groups",
+            tx(
+              "MASQUE 出站 " + label + " 的 MTU 须在 576–16000 之间",
+              'MASQUE outbound "' + label + '" MTU must be between 576 and 16000',
+              locale,
+            ),
+          );
+        }
+        if (
+          profile === "cloudflare" &&
+          (!String(g.privateKey || extraObj?.private_key || "").trim() ||
+            !String(g.publicKey || extraObj?.public_key || "").trim())
+        ) {
+          addWarning(
+            "groups",
+            tx(
+              "MASQUE 出站 " + label + " 尚未填写 WARP private_key 或 public_key",
+              'MASQUE outbound "' + label + '" is missing WARP private_key or public_key',
+              locale,
+            ),
+          );
+        }
+        continue;
+      }
+      if (isLx && g.type === "trusttunnel") {
+        const label = g.name || "trusttunnel";
+        if (!String(g.password || extraObj?.password || "").trim()) {
+          addError(
+            "groups",
+            tx(
+              "TrustTunnel 出站 " + label + " 必须填写密码",
+              'TrustTunnel outbound "' + label + '" requires a password',
+              locale,
+            ),
+          );
+        }
+        if (g.quic && String(g.tlsUtlsFingerprint || "").trim()) {
+          addError(
+            "groups",
+            tx(
+              "TrustTunnel 出站 " + label + " 启用 QUIC（HTTP/3）时不能同时设置 uTLS 指纹",
+              'TrustTunnel outbound "' + label + '" cannot combine QUIC (HTTP/3) with uTLS fingerprint',
+              locale,
+            ),
+          );
+        }
+        continue;
+      }
+      if (isLx && g.type === "wireguard") {
+        const label = g.name || "wireguard";
+        const hasI1 = Boolean(String(g.i1 || extraObj?.i1 || "").trim());
+        const hasSugar = Boolean(
+          String(g.awgId || extraObj?.id || "").trim() ||
+            String(g.awgIp || extraObj?.ip || "").trim() ||
+            String(g.awgIb || extraObj?.ib || "").trim(),
+        );
+        if (hasI1 && hasSugar) {
+          addError(
+            "groups",
+            tx(
+              "AmneziaWG 端点 " + label + " 不能同时配置自定义 i1 与伪装快捷参数（id / ip / ib）",
+              'AmneziaWG endpoint "' + label + '" cannot combine custom i1 with masquerade sugar (id / ip / ib)',
+              locale,
+            ),
+          );
+        }
+        if (String(g.awgIp || "").trim() === "quic" && !String(g.awgId || "").trim()) {
+          addError(
+            "groups",
+            tx(
+              "AmneziaWG 端点 " + label + " 使用 ip=quic 伪装时必须填写伪装域名 id",
+              'AmneziaWG endpoint "' + label + '" requires masquerade domain "id" when ip is "quic"',
+              locale,
+            ),
+          );
+        }
+        if (String(g.headerProtectionKey || extraObj?.header_protection_key || "").trim()) {
+          const lowS = ["s1", "s2", "s3", "s4"].filter((k) => {
+            const v = optInt(g[k] ?? extraObj?.[k]);
+            return v === undefined || v < 12;
+          });
+          if (lowS.length) {
+            addError(
+              "groups",
+              tx(
+                "AmneziaWG 3.x 端点 " + label + " 启用 header_protection_key 时，s1–s4 均须 ≥ 12",
+                'AmneziaWG 3.x endpoint "' + label + '" requires s1–s4 >= 12 when header_protection_key is set',
+                locale,
+              ),
+            );
+          }
+        }
+        continue;
+      }
+      if (isSb && g.type === "hysteria2") {
         const label = g.name || "hysteria2";
         const rawPort = g.serverPort ?? g.server_port ?? g.port;
         if (String(rawPort ?? "").trim() && !isValidPort(rawPort)) {
@@ -598,7 +841,7 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
     let emptyFilterError = false;
     if (
       mode === "full" &&
-      (client === "singbox" || client === "clash") &&
+      (isSb || client === "clash") &&
       validFilters &&
       hasFilter
     ) {
@@ -618,7 +861,7 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
       }
     }
     if (
-      client === "singbox" &&
+      isSb &&
       g.type === "select" &&
       g.defaultMember &&
       g.defaultMember !== "REJECT" &&
@@ -663,7 +906,7 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
       }
     }
     for (const m of g.members || []) {
-      if (client === "singbox" && m === "REJECT") {
+      if (isSb && m === "REJECT") {
         addError(
           "groups",
           tx(
@@ -687,7 +930,7 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
         );
       }
     }
-    if (client === "singbox" && g.defaultMember === "REJECT") {
+    if (isSb && g.defaultMember === "REJECT") {
       addError(
         "groups",
         tx(
@@ -704,7 +947,9 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
   }
 
   const groupEntryByName = new Map(
-    c.groups.filter(isGroupEntry).map((g) => [g.name, g]),
+    c.groups
+      .filter((g) => isGroupEntry(g) || (isLx && g.type === "chain"))
+      .map((g) => [g.name, g]),
   );
   const visiting = new Set(),
     done = new Set();
@@ -727,12 +972,13 @@ function validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteS
 }
 
 function validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, locale = getLocale()) {
+  const isSb = isSingboxClient(client);
   const singboxDnsTags = new Set(
-    client === "singbox" ? (c.dns?.servers || []).map((s) => s.tag) : [],
+    isSb ? (c.dns?.servers || []).map((s) => s.tag) : [],
   );
   const allowedRuleTypes = new Set([
     ...ruleTypesFor(client).map(([type]) => type),
-    ...(client === "singbox" ? ["all"] : []),
+    ...(isSb ? ["all"] : []),
     "custom",
     "native",
   ]);
@@ -745,7 +991,7 @@ function validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, 
       }
       continue;
     }
-    if (client === "singbox") {
+    if (isSb) {
       const action = singboxRuleAction(r);
       if (!SINGBOX_VALID_ACTIONS.has(action))
         addError(
@@ -813,7 +1059,7 @@ function validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, 
       );
       continue;
     }
-    const allowNoMatcher = client === "singbox" && r.type === "all";
+    const allowNoMatcher = isSb && r.type === "all";
     const ruleValues = r.type === "domain_regex" ? splitLines(r.values) : lines(r.values);
     if (!allowNoMatcher && !["ruleset", "native"].includes(r.type) && !ruleValues.length)
       addError(
@@ -854,7 +1100,7 @@ function validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, 
     }
     if (
       r.type === "port" &&
-      lines(r.values).some((x) => !isValidPortSpec(x, { allowColonAndOpenEnded: client === "singbox" }))
+      lines(r.values).some((x) => !isValidPortSpec(x, { allowColonAndOpenEnded: isSb }))
     )
       addError(
         "rules",
@@ -928,7 +1174,7 @@ function validateClashInbounds(c, addError, locale = getLocale()) {
     addError("inbounds", tx("监听入站名称不能重复", "Listener inbound names cannot be duplicated", locale));
 }
 
-function validateSingboxInbounds(c, addError, locale = getLocale()) {
+function validateSingboxInbounds(c, addError, addWarning = () => {}, locale = getLocale(), isLx = false) {
   const sbTags = [];
   for (const item of c.inbounds || []) {
     if (item.type === "custom") {
@@ -968,12 +1214,103 @@ function validateSingboxInbounds(c, addError, locale = getLocale()) {
           locale,
         ),
       );
+    if (isLx && item.type === "trusttunnel") {
+      const hasNativeUsers = Array.isArray(item.native?.users) && item.native.users.length > 0;
+      if (!hasNativeUsers && (!String(item.username || "").trim() || !String(item.password || "").trim())) {
+        addError(
+          "inbounds",
+          tx(
+            "TrustTunnel 入站 " + (tag || "trusttunnel") + " 必须填写用户名和密码",
+            'TrustTunnel inbound "' + (tag || "trusttunnel") + '" requires a username and password',
+            locale,
+          ),
+        );
+      }
+      if (!String(item.tlsCertPath || "").trim() || !String(item.tlsKeyPath || "").trim()) {
+        addWarning(
+          "inbounds",
+          tx(
+            "TrustTunnel 入站 " + (tag || "trusttunnel") + " 尚未填写 TLS 证书与私钥路径",
+            'TrustTunnel inbound "' + (tag || "trusttunnel") + '" is missing TLS certificate and key paths',
+            locale,
+          ),
+        );
+      }
+    }
   }
   if (new Set(sbTags).size !== sbTags.length)
     addError("inbounds", tx("入站标签不能重复", "Inbound tags cannot be duplicated", locale));
 }
 
-function validateSingboxDnsAndRefs(c, outboundNameSet, addError, addWarning, locale = getLocale()) {
+function validateSingboxLxGeneral(c, outboundNameSet, nodeNameSet, addError, addWarning, locale = getLocale()) {
+  const lx = c.lx;
+  if (!lx || typeof lx !== "object") return;
+  if (lx.detourMode === "custom") {
+    for (const tag of lines(lx.detourExceptOutbounds)) {
+      if (!outboundNameSet.has(tag) && !nodeNameSet.has(tag)) {
+        addError(
+          "general",
+          tx(
+            "lx.detour.except_outbounds 引用了不存在的出站：" + tag,
+            "lx.detour.except_outbounds references a missing outbound: " + tag,
+            locale,
+          ),
+        );
+      }
+    }
+  }
+  if (lx.sniffGuardEnabled && String(lx.sniffGuardDetourType || "").trim()) {
+    for (const raw of String(lx.sniffGuardDetourType).split(/\r?\n/)) {
+      const item = raw.trim();
+      if (!item || /^[#;]/.test(item)) continue;
+      if (!/^[^=:\s]+\s*[:=]\s*(?:never|clean|suspect)$/i.test(item)) {
+        addError(
+          "general",
+          tx(
+            "lx.sniff_guard.detour_type 格式须为 协议类型=never|clean|suspect：" + item,
+            "lx.sniff_guard.detour_type entries must use type=never|clean|suspect: " + item,
+            locale,
+          ),
+        );
+      }
+    }
+  }
+  if (String(lx.wgReadDatagramCount ?? "").trim()) {
+    const n = optInt(lx.wgReadDatagramCount);
+    if (n === undefined || n < 1 || n > 128) {
+      addError(
+        "general",
+        tx(
+          "lx.wg.buffers.read_datagram_count 须为 1–128 的整数",
+          "lx.wg.buffers.read_datagram_count must be an integer between 1 and 128",
+          locale,
+        ),
+      );
+    }
+  }
+  if (lx.wgIdleEnabled) {
+    if (String(lx.wgIdleSuspendReachable || "").trim() && !String(lx.wgIdleSuspend || "").trim()) {
+      addError(
+        "general",
+        tx(
+          "lx.wg.idle.suspend_reachable 必须配合 suspend 一起设置",
+          "lx.wg.idle.suspend_reachable requires lx.wg.idle.suspend",
+          locale,
+        ),
+      );
+    }
+    addWarning(
+      "general",
+      tx(
+        "lx.wg.idle 仅适用于启用 with_lx_idle_suspend 的移动端 AAR 构建，桌面端二进制会拒绝启动。",
+        "lx.wg.idle is only supported on mobile AAR builds with with_lx_idle_suspend; desktop binaries reject it.",
+        locale,
+      ),
+    );
+  }
+}
+
+function validateSingboxDnsAndRefs(c, outboundNameSet, addError, addWarning, locale = getLocale(), isLx = false) {
   const tags = c.dns.servers.map((s) => s.tag);
   const dnsServerTags = new Set(tags);
   const dnsServerByTag = new Map(c.dns.servers.map((s) => [s.tag, s]));
@@ -988,6 +1325,48 @@ function validateSingboxDnsAndRefs(c, outboundNameSet, addError, addWarning, loc
   for (const s of c.dns.servers) {
     if (s.type === "fakeip" && !s.inet4 && !s.inet6)
       addError("dns", tx("FakeIP 至少填写一个地址段", "FakeIP requires at least one address range", locale));
+    if (isLx && s.type === "group") {
+      const membersList = (Array.isArray(s.groupServers) ? s.groupServers : lines(s.groupServers))
+        .map((t) => String(t || "").trim())
+        .filter(Boolean);
+      if (!membersList.length) {
+        addError(
+          "dns",
+          tx(
+            "DNS 服务器组 " + s.tag + " 至少需要选择 1 个成员服务器",
+            'DNS server group "' + s.tag + '" requires at least 1 member server',
+            locale,
+          ),
+        );
+      }
+      for (const m of membersList) {
+        if (m === s.tag || !dnsServerTags.has(m)) {
+          addError(
+            "dns",
+            tx(
+              "DNS 服务器组 " + s.tag + " 引用了无效或自身的成员：" + m,
+              'DNS server group "' + s.tag + '" references a missing or self server: ' + m,
+              locale,
+            ),
+          );
+        }
+      }
+      const hostList = (Array.isArray(s.groupHosts) ? s.groupHosts : lines(s.groupHosts))
+        .map((t) => String(t || "").trim())
+        .filter(Boolean);
+      for (const h of hostList) {
+        if (!dnsServerTags.has(h) || dnsServerByTag.get(h)?.type !== "hosts") {
+          addError(
+            "dns",
+            tx(
+              "DNS 服务器组 " + s.tag + " 的 hosts 字段仅可引用已存在的 hosts 类型服务器：" + h,
+              'DNS server group "' + s.tag + '" hosts must reference existing hosts-type servers: ' + h,
+              locale,
+            ),
+          );
+        }
+      }
+    }
     if (!SINGBOX_SERVERLESS_DNS_TYPES.has(s.type) && !s.server)
       addError(
         "dns",
@@ -1159,6 +1538,7 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
   const balancerTags = (c.balancers || []).map((b) => String(b.tag || "").trim());
   const nodeNames = c.nodes.map((n) => n.name || n.tag);
   const nodeNameSet = new Set(nodeNames);
+  const isSb = isSingboxClient(client);
   const outboundNames =
     client === "xray"
       ? unique([
@@ -1169,14 +1549,14 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
           ...balancerTags.filter(Boolean),
           ...nodeNames.filter(Boolean),
         ])
-      : client === "singbox"
+      : isSb
         ? unique([...groups.filter(Boolean), "DIRECT"])
         : !isObjectConfig(client)
           ? unique([...groups, "PROXY", "DIRECT", "REJECT"])
           : [...groups, "DIRECT", "REJECT"];
   const outboundNameSet = new Set(outboundNames);
   const rulePolicies =
-    client === "singbox" ? [...outboundNames, "REJECT"] : outboundNames;
+    isSb ? [...outboundNames, "REJECT"] : outboundNames;
   const rulePolicySet = new Set(rulePolicies);
 
   if (groups.some((x) => !x.trim()) || new Set(groups).size !== groups.length)
@@ -1186,7 +1566,7 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
       (g) =>
         g.type !== "custom" &&
         (g.name === "REJECT" ||
-          (g.name === "DIRECT" && !(client === "singbox" && g.type === "direct"))),
+          (g.name === "DIRECT" && !(isSb && g.type === "direct"))),
     )
   )
     addError("groups", tx("DIRECT / REJECT 是保留策略", "DIRECT and REJECT are reserved policy names", locale));
@@ -1201,7 +1581,7 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
 
   if (client === "xray") validateXray(c, balancerTags, addError, addWarning, locale);
 
-  if (client === "singbox" && c.final === "REJECT")
+  if (isSb && c.final === "REJECT")
     addError(
       "rules",
       tx(
@@ -1225,9 +1605,11 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
   validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, locale);
 
   if (client === "clash") validateClashInbounds(c, addError, locale);
-  if (client === "singbox") {
-    validateSingboxInbounds(c, addError, locale);
-    validateSingboxDnsAndRefs(c, outboundNameSet, addError, addWarning, locale);
+  if (isSb) {
+    const isLx = isSingboxLx(client);
+    validateSingboxInbounds(c, addError, addWarning, locale, isLx);
+    validateSingboxDnsAndRefs(c, outboundNameSet, addError, addWarning, locale, isLx);
+    if (isLx) validateSingboxLxGeneral(c, outboundNameSet, nodeNameSet, addError, addWarning, locale);
   }
 
   if (c.panel?.enabled && client !== "xray" && !c.panel.secret)
@@ -1350,6 +1732,9 @@ const PUBLISHED_TOP_KEYS = {
   singbox: new Set([
     "outbounds", "inbounds", "route", "dns", "log", "experimental", "ntp", "endpoints",
   ]),
+  "singbox-lx": new Set([
+    "outbounds", "inbounds", "route", "dns", "log", "experimental", "ntp", "endpoints", "lx",
+  ]),
   xray: new Set([
     "outbounds", "inbounds", "routing", "dns", "log", "policy", "stats", "api", "fakedns",
   ]),
@@ -1398,6 +1783,36 @@ const CANONICAL_JSON_KEYS = {
       "certificate",
       "certificate_providers",
       "services",
+    ].map((key) => [key.toLowerCase(), key]),
+  ),
+  "singbox-lx": new Map(
+    [
+      "route",
+      "rule_set",
+      "rules",
+      "url",
+      "type",
+      "tag",
+      "format",
+      "inbounds",
+      "outbounds",
+      "endpoints",
+      "stack",
+      "dns",
+      "servers",
+      "experimental",
+      "clash_api",
+      "v2ray_api",
+      "cache_file",
+      "external_ui_download_url",
+      "http_client",
+      "http_clients",
+      "log",
+      "ntp",
+      "certificate",
+      "certificate_providers",
+      "services",
+      "lx",
     ].map((key) => [key.toLowerCase(), key]),
   ),
   xray: new Map(
@@ -1597,7 +2012,7 @@ export function validatePublishedArtifact(client, text, policy = {}) {
         }
       }
     }
-  } else if (client === "singbox" || client === "xray") {
+  } else if (isSingboxClient(client) || client === "xray") {
     let parsed;
     try {
       parsed = JSON.parse(text);
@@ -1629,7 +2044,7 @@ export function validatePublishedArtifact(client, text, policy = {}) {
         ),
       );
     }
-    if (client === "singbox") {
+    if (isSingboxClient(client)) {
       assertSingbox115Config(parsed, locale);
       if (Array.isArray(parsed.route?.rule_set)) {
         for (const entry of parsed.route.rule_set) {

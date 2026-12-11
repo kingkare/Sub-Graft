@@ -4,6 +4,7 @@ import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import { CLIENTS, excludesSubscriptionNodes } from "@/shared/model.js";
 import { sourceDates, sourceStats } from "@/utils/subscriptions.js";
+import { preloadModal } from "@/utils/preload.js";
 import UiButton from "@/components/ui/UiButton.vue";
 import UiIcon from "@/components/ui/UiIcon.vue";
 import UiDropdown from "@/components/ui/UiDropdown.vue";
@@ -62,6 +63,10 @@ async function exportSourceNodes(index) {
     store.toast(err.message);
   }
 }
+
+function prefetchModalKind(kind) {
+  void preloadModal(kind).catch(() => {});
+}
 </script>
 
 <template>
@@ -99,6 +104,9 @@ async function exportSourceNodes(index) {
             variant="soft-primary"
             size="sm"
             class="shadow-card"
+            @pointerenter="prefetchModalKind('source')"
+            @focusin="prefetchModalKind('source')"
+            @pointerdown="prefetchModalKind('source')"
             @click="store.openModal('source', t('添加订阅', 'Add Subscription'))"
           >
             <UiIcon name="plus" :size="15" />
@@ -140,6 +148,9 @@ async function exportSourceNodes(index) {
               :title="t('编辑订阅链接', 'Edit subscription URL')"
               :aria-label="isEn ? `Edit ${s.name}` : `编辑 ${s.name}`"
               class="inline-flex size-7 items-center justify-center rounded-sm border border-transparent bg-transparent text-muted transition-colors duration-150 ease-subgraft hover:bg-hover hover:text-ink-strong"
+              @pointerenter="prefetchModalKind('source')"
+              @focusin="prefetchModalKind('source')"
+              @pointerdown="prefetchModalKind('source')"
               @click="store.openModal('source', t('编辑订阅链接', 'Edit Subscription'), { sourceId: s.id })"
             >
               <UiIcon name="edit" :size="14" />
@@ -179,6 +190,8 @@ async function exportSourceNodes(index) {
                   type="button"
                   role="menuitem"
                   class="subgraft-menu-item justify-start"
+                  @pointerenter="prefetchModalKind('nodes')"
+                  @focusin="prefetchModalKind('nodes')"
                   @click="close(); store.openModal('nodes', isEn ? `${s.name} · Nodes` : `${s.name} · 节点文件`, { mode: 'view', index: i })"
                 >
                   {{ t("查看 / 编辑节点文件", "View / Edit Nodes") }}
@@ -284,6 +297,9 @@ async function exportSourceNodes(index) {
           variant="primary"
           size="lg"
           class="rounded-xl px-6 text-base leading-none font-semibold"
+          @pointerenter="prefetchModalKind('source')"
+          @focusin="prefetchModalKind('source')"
+          @pointerdown="prefetchModalKind('source')"
           @click="store.openModal('source', t('添加订阅', 'Add Subscription'))"
         >
           <UiIcon name="plus" :size="18" />
@@ -311,6 +327,9 @@ async function exportSourceNodes(index) {
       <button
         type="button"
         class="inline-flex min-h-5.5 items-center gap-1 border-0 bg-transparent p-0 text-xs font-medium text-muted transition-colors duration-150 ease-subgraft hover:text-accent"
+        @pointerenter="prefetchModalKind('nodes')"
+        @focusin="prefetchModalKind('nodes')"
+        @pointerdown="prefetchModalKind('nodes')"
         @click="store.openModal('nodes', t('全部 · 节点文件', 'All · Nodes'), { mode: 'view' })"
       >
         <UiIcon name="code" :size="13" />
@@ -319,6 +338,9 @@ async function exportSourceNodes(index) {
       <button
         type="button"
         class="inline-flex min-h-5.5 items-center gap-1 border-0 bg-transparent p-0 text-xs font-medium text-muted transition-colors duration-150 ease-subgraft hover:text-accent"
+        @pointerenter="prefetchModalKind('nodes')"
+        @focusin="prefetchModalKind('nodes')"
+        @pointerdown="prefetchModalKind('nodes')"
         @click="store.openModal('nodes', t('导入节点', 'Import Nodes'), { mode: 'import' })"
       >
         <span>{{ t("导入节点", "Import Nodes") }}</span>

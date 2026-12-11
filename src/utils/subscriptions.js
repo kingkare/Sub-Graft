@@ -8,6 +8,7 @@ export function buildImportUrl(url, client, name = "SubGraft") {
   return {
     clash: `clash://install-config?url=${encoded}&name=${title}`,
     singbox: `sing-box://import-remote-profile?url=${encoded}#${title}`,
+    "singbox-lx": `sing-box://import-remote-profile?url=${encoded}#${title}`,
     loon: `loon://import?sub=${encoded}`,
     shadowrocket: `shadowrocket://config/add/${encodeURI(url)}`,
   }[client];

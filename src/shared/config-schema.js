@@ -1,4 +1,5 @@
 import singbox from "./schemas/sing-box.json" with { type: "json" };
+import singboxLx from "./schemas/sing-box-lx.js";
 import clash from "./schemas/clash.js";
 import xray, { xrayRule } from "./schemas/xray.js";
 import { iniSchemas, iniSectionName, iniLineKeywords, iniOptions, iniRuleTypes } from "./schemas/ini.js";
@@ -19,7 +20,7 @@ export {
   configSectionKeys,
   configSectionHasKey,
 };
-export const configSchemas = { clash, singbox, xray, ...iniSchemas };
+export const configSchemas = { clash, singbox, "singbox-lx": singboxLx, xray, ...iniSchemas };
 export const clashRuleTypes = "DOMAIN DOMAIN-SUFFIX DOMAIN-KEYWORD DOMAIN-REGEX GEOSITE IP-CIDR IP-CIDR6 IP-SUFFIX IP-ASN GEOIP SRC-GEOIP SRC-IP-ASN SRC-IP-CIDR SRC-IP-SUFFIX DST-PORT SRC-PORT IN-PORT IN-TYPE IN-USER IN-NAME PROCESS-PATH PROCESS-PATH-REGEX PROCESS-NAME PROCESS-NAME-REGEX UID NETWORK DSCP RULE-SET AND OR NOT SUB-RULE MATCH";
 
 function isObject(value) {
@@ -222,7 +223,7 @@ export function schemaAt(client, path, data, root = configSchemas[client], allUn
 export function editorRootSchema(client, scope, section) {
   const schema = configSchemas[client];
   if (scope === "rule" && client === "xray") return xrayRule;
-  if (client === "singbox") {
+  if (client === "singbox" || client === "singbox-lx") {
     if (scope === "rule") return { $ref: "#/$defs/Rule" };
     if (scope === "dns-rule") return { $ref: "#/$defs/DNSRule" };
   }

@@ -229,6 +229,20 @@ test("compiler, validator, and section-sync emit English messages when locale is
   const clashRes = compile(project.clients.clash, "clash", { mode: "template", locale: "en" });
   assert.equal(clashRes.errors.length, 0);
   assert.match(clashRes.text, /^# Base template without subscription nodes/);
+
+  // sing-box-lx English option catalogs & validation errors contain zero Chinese characters
+  const { singboxOutboundTypes, singboxInboundTypes } = await import("../src/shared/model.js");
+  for (const [, label] of [...singboxOutboundTypes("en", "singbox-lx"), ...singboxInboundTypes("en", "singbox-lx")]) {
+    assert.doesNotMatch(label, /[\u4e00-\u9fff]/, "Expected English label, got: " + label);
+  }
+  const lx = project.clients["singbox-lx"];
+  lx.lx.wgReadDatagramCount = 999;
+  lx.groups.push({ id: "bad-chain", name: "C1", type: "chain", members: ["DIRECT"] });
+  const enLxVal = validate(lx, "singbox-lx", "template", { locale: "en" });
+  assert.ok(enLxVal.errors.length >= 2);
+  for (const err of enLxVal.errors) {
+    assert.doesNotMatch(err, /[\u4e00-\u9fff]/, "Expected English LX validation error, got: " + err);
+  }
 });
 
 test("utils localize dates, stats, storage options, and editor diagnostics in English", async () => {

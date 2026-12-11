@@ -4,13 +4,15 @@ import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import {
   CLIENTS,
+  isSingboxClient,
   supportsOptionalSubscriptionNodes,
   supportsRemoteSubscriptions,
 } from "@/shared/model.js";
 import { buildImportUrl } from "@/utils/subscriptions.js";
+import { preloadHeavyEditorModules, preloadModal } from "@/utils/preload.js";
 import UiButton from "@/components/ui/UiButton.vue";
 import UiIcon from "@/components/ui/UiIcon.vue";
-import UiSwitch from "@/components/ui/UiSwitch.vue";
+import UiSegmented from "@/components/ui/UiSegmented.vue";
 import { TurnstileModal } from "@/components/modals/turnstile-component.js";
 
 const store = useSubGraft();
@@ -21,6 +23,19 @@ const challengeSiteKey = ref("");
 const linkInputId = useId();
 
 const client = computed(() => store.state.project.client);
+const isSingbox = computed(() => isSingboxClient(client.value));
+const singboxVariantOptions = computed(() => [
+  ["singbox", t("原版 1.15", "Vanilla 1.15")],
+  ["singbox-lx", "sing-box-lx"],
+]);
+const remoteModeOptions = computed(() => [
+  ["remote", t("远程订阅链接", "Remote Subscription")],
+  ["inline", t("内嵌节点", "Inline Nodes")],
+]);
+const optionalSubNodesOptions = computed(() => [
+  ["manual", t("仅含手动节点", "Manual Nodes Only")],
+  ["all", t("包含订阅节点", "Include Subscription Nodes")],
+]);
 const hasImportScheme = computed(() =>
   Boolean(buildImportUrl("https://example.invalid/s/token", client.value)),
 );
@@ -96,6 +111,20 @@ function openQr() {
   store.openModal("qr", t("订阅二维码", "Subscription QR Code"), { url });
 }
 
+function prefetchQr() {
+  void preloadModal("qr").catch(() => {});
+}
+
+function prefetchPreviewModal() {
+  void preloadModal("preview-edit").catch(() => {});
+  void preloadHeavyEditorModules();
+}
+
+function prefetchAltSingbox() {
+  const alt = client.value === "singbox-lx" ? "singbox" : "singbox-lx";
+  void store.prefetchPreset(alt, "simple", { onlyIfUnhydrated: true });
+}
+
 async function openPreview() {
   previewBusy.value = true;
   const requestedClient = client.value;
@@ -151,33 +180,53 @@ async function doImport() {
 
 <template>
   <section class="subgraft-generated mt-2 flex-none px-5 pt-4 pb-5 max-md:mt-1 max-md:px-3.5 max-md:pt-3.5 max-md:pb-4">
-    <div class="mb-3 flex flex-wrap items-center justify-between gap-2 max-md:mb-2.5">
+    <div class="mb-3 flex min-h-[calc(1.75rem+6px)] flex-wrap items-center justify-between gap-2 max-md:mb-2.5">
       <h2 class="flex items-center gap-1.5 text-base font-semibold text-ink-strong">
         <UiIcon name="link" :size="15" class="text-accent" />
         <span>{{ t("客户端配置订阅", "Client Config Subscription") }}</span>
       </h2>
       <div
         v-if="supportsRemote"
-        class="flex items-center gap-2 text-xs text-muted"
-        :title="t('关闭时写入远程订阅链接并静态分发；开启时将全部节点内嵌进配置并在拉取时更新订阅', 'When off, embeds remote subscription URLs with static delivery. When on, inlines all nodes and refreshes on pull.')"
+        key="mode-remote"
+        class="flex items-center gap-2"
+        :title="t('远程订阅链接：写入订阅地址并静态分发；内嵌节点：将全部节点写入配置并在拉取时更新订阅', 'Remote Subscription: embeds subscription URLs with static delivery. Inline Nodes: embeds all nodes and refreshes on pull.')"
       >
-        <span class="select-none">{{ inlineNodes ? t("内嵌节点", "Inline Nodes") : t("远程订阅链接", "Remote Subscription") }}</span>
-        <UiSwitch
-          :model-value="inlineNodes"
-          :label="t('内嵌节点', 'Inline Nodes')"
-          @update:model-value="store.setInlineNodes($event)"
+        <UiSegmented
+          compact
+          :model-value="inlineNodes ? 'inline' : 'remote'"
+          :options="remoteModeOptions"
+          :label="t('节点分发方式', 'Node delivery mode')"
+          @update:model-value="store.setInlineNodes($event === 'inline')"
         />
       </div>
       <div
         v-else-if="supportsOptionalSubNodes"
-        class="flex items-center gap-2 text-xs text-muted"
-        :title="t('开启时将订阅节点与手动节点一并内嵌并在拉取时更新；关闭时仅嵌入手动导入的单节点，订阅节点在 Shadowrocket 客户端自行添加并静态分发', 'When on, embeds subscription and manual nodes and refreshes on pull. When off, embeds manual nodes only with static delivery while subscriptions are added in Shadowrocket.')"
+        key="mode-optional-sub"
+        class="flex items-center gap-2"
+        :title="t('仅含手动节点：仅内嵌手动导入节点并静态分发，订阅节点在 Shadowrocket 客户端自行添加；包含订阅节点：将订阅与手动节点一并内嵌并在拉取时更新', 'Manual Nodes Only: embeds manual nodes with static delivery while subscriptions are added in Shadowrocket. Include Subscription Nodes: embeds all nodes and refreshes on pull.')"
       >
-        <span class="select-none">{{ includeSubscriptionNodes ? t("包含订阅节点", "Include Subscription Nodes") : t("仅含手动节点", "Manual Nodes Only") }}</span>
-        <UiSwitch
-          :model-value="includeSubscriptionNodes"
-          :label="t('包含订阅节点', 'Include Subscription Nodes')"
-          @update:model-value="store.setExcludeSubscriptionNodes(!$event)"
+        <UiSegmented
+          compact
+          :model-value="includeSubscriptionNodes ? 'all' : 'manual'"
+          :options="optionalSubNodesOptions"
+          :label="t('订阅节点模式', 'Subscription node mode')"
+          @update:model-value="store.setExcludeSubscriptionNodes($event === 'manual')"
+        />
+      </div>
+      <div
+        v-else-if="isSingbox"
+        key="mode-singbox"
+        class="flex items-center gap-2"
+        :title="t('切换 sing-box 原版与 sing-box-lx，两者配置与订阅链接完全独立', 'Switch between vanilla sing-box and sing-box-lx; configs and links are completely separate')"
+      >
+        <UiSegmented
+          compact
+          :model-value="client"
+          :options="singboxVariantOptions"
+          :label="t('sing-box 内核版本', 'sing-box variant')"
+          @pointerenter="prefetchAltSingbox"
+          @focusin="prefetchAltSingbox"
+          @update:model-value="store.switchClient($event)"
         />
       </div>
     </div>
@@ -203,6 +252,9 @@ async function doImport() {
           :title="t('二维码', 'QR Code')"
           :aria-label="t('显示订阅二维码', 'Show subscription QR code')"
           :disabled="!linkReady"
+          @pointerenter="prefetchQr"
+          @focusin="prefetchQr"
+          @pointerdown="prefetchQr"
           @click="openQr"
         >
           <UiIcon name="qr" :size="15" />
@@ -213,6 +265,9 @@ async function doImport() {
           :title="t('预览配置', 'Preview config')"
           :aria-label="t('预览配置', 'Preview config')"
           :disabled="previewBusy"
+          @pointerenter="prefetchPreviewModal"
+          @focusin="prefetchPreviewModal"
+          @pointerdown="prefetchPreviewModal"
           @click="openPreview"
         >
           <UiIcon name="fileCode" :size="15" />

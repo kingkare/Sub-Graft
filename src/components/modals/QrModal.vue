@@ -1,5 +1,6 @@
 <script setup>
-import { onMounted, ref } from "vue";
+import { computed } from "vue";
+import qrcode from "qrcode-generator";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import UiModal from "@/components/ui/UiModal.vue";
@@ -11,13 +12,10 @@ const props = defineProps({
 
 const store = useSubGraft();
 const { t } = useI18n();
-const count = ref(0);
-const qrPath = ref("");
-const qrError = ref(false);
 
-onMounted(async () => {
+const qrData = computed(() => {
+  if (!props.url) return { count: 0, path: "", error: false };
   try {
-    const { default: qrcode } = await import("qrcode-generator");
     const qr = qrcode(0, "M");
     qr.addData(props.url);
     qr.make();
@@ -28,12 +26,15 @@ onMounted(async () => {
         if (qr.isDark(r, c)) parts.push(`M${c} ${r}h1v1h-1z`);
       }
     }
-    count.value = n;
-    qrPath.value = parts.join("");
+    return { count: n, path: parts.join(""), error: false };
   } catch {
-    qrError.value = true;
+    return { count: 0, path: "", error: true };
   }
 });
+
+const count = computed(() => qrData.value.count);
+const qrPath = computed(() => qrData.value.path);
+const qrError = computed(() => qrData.value.error);
 
 async function copy() {
   if (!props.url) return;

@@ -2,7 +2,7 @@
 import { computed, ref, useId } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
-import { CLIENTS } from "@/shared/model.js";
+import { CLIENTS, isSingboxClient } from "@/shared/model.js";
 import { detourOptions as getDetourOptions } from "@/utils/singbox-options.js";
 import SectionHeader from "@/components/subgraft/SectionHeader.vue";
 import UiPanel from "@/components/ui/UiPanel.vue";
@@ -21,7 +21,7 @@ const showSecret = ref(false);
 const secretId = useId();
 const client = computed(() => store.state.project.client);
 const p = computed(() => store.cfg.value.panel || {});
-const isSingbox = computed(() => client.value === "singbox");
+const isSingbox = computed(() => isSingboxClient(client.value));
 
 function setPanel(key, value) {
   (store.cfg.value.panel ??= {})[key] = value;
@@ -157,7 +157,7 @@ const defaultModeOptions = computed(() => [
     </template>
 
     <!-- Clash & sing-box -->
-    <template v-else-if="['clash', 'singbox'].includes(client)">
+    <template v-else-if="client === 'clash' || isSingbox">
       <UiPanel
         :title="isSingbox ? t('Clash API 兼容面板', 'Clash-Compatible Panel API') : t('外部控制器与面板', 'External Controller & Panel')"
         collapsible

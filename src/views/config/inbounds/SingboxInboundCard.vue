@@ -18,6 +18,7 @@ const LISTEN_INBOUND_TYPES = new Set([
   "direct",
   "redirect",
   "tproxy",
+  "trusttunnel",
 ]);
 
 const props = defineProps({
@@ -39,7 +40,14 @@ const labels = computed(() => ({
   direct: t("Direct 端口转发", "Direct Port Forward"),
   redirect: t("Redirect 透明代理", "Redirect Transparent Proxy"),
   tproxy: t("TProxy 透明代理", "TProxy Transparent Proxy"),
+  trusttunnel: t("TrustTunnel 服务端入站", "TrustTunnel Server Inbound"),
 }));
+
+const quicCcOptions = computed(() => [
+  ["bbr", "BBR"],
+  ["cubic", "CUBIC"],
+  ["reno", "Reno"],
+]);
 
 const dnsModeOptions = computed(() => [
   ["hijack", t("hijack", "Hijack")],
@@ -173,6 +181,22 @@ function setField(key, value) {
         <UiField :label="t('传输网络 · network', 'Network')" :model-value="item.network || ''" :options="networkOptions" omit-value="tcp,udp" inline compact @update:model-value="setField('network', $event)" @commit="store.save({ markCustom: true })" />
       </div>
       <UiToggleRow :label="t('UDP 映射 · udp_mapping', 'UDP Mapping')" :model-value="Boolean(item.udpMapping)" @update:model-value="setField('udpMapping', $event); store.save({ markCustom: true })" />
+    </template>
+
+    <!-- TrustTunnel (sing-box-lx) -->
+    <template v-else-if="item.type === 'trusttunnel'">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <UiField :label="t('标签 · tag', 'Tag')" :model-value="item.tag" placeholder="trusttunnel-in" @update:model-value="setField('tag', $event)" @typing="store.saveTyping(`sbi-tag:${item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+        <UiField :label="t('监听地址 · listen', 'Listen Address')" :model-value="item.listen" placeholder="::" @update:model-value="setField('listen', $event)" @typing="store.saveTyping(`sbi-lis:${item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+        <UiField :label="t('端口 · listen_port', 'Listen Port')" :model-value="item.port" type="number" placeholder="443" @update:model-value="setField('port', $event)" @typing="store.saveTyping(`sbi-port:${item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+        <UiField :label="t('监听协议 · network', 'Listener Network')" :model-value="item.network || ''" :options="networkOptions" omit-value="tcp,udp" inline compact @update:model-value="setField('network', $event)" @commit="store.save({ markCustom: true })" />
+        <UiField :label="t('认证用户名 · users[0].username', 'Username')" :model-value="item.username" sensitive @update:model-value="setField('username', $event)" @typing="store.saveTyping(`sbi-u:${item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+        <UiField :label="t('认证密码 · users[0].password', 'Password')" :model-value="item.password" type="password" sensitive @update:model-value="setField('password', $event)" @typing="store.saveTyping(`sbi-pw:${item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+        <UiField :label="t('QUIC 拥塞控制 · quic_congestion_control', 'QUIC Congestion Control')" :model-value="item.quicCongestionControl || 'bbr'" :options="quicCcOptions" omit-value="bbr" inline compact @update:model-value="setField('quicCongestionControl', $event)" @commit="store.save({ markCustom: true })" />
+        <UiField :label="t('SNI 域名 · tls.server_name', 'TLS Server Name')" :model-value="item.tlsServerName || ''" placeholder="vpn.example.com" @update:model-value="setField('tlsServerName', $event)" @typing="store.saveTyping(`sbi-sni:${item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+        <UiField :label="t('TLS 证书路径 · tls.certificate_path', 'TLS Certificate Path')" :model-value="item.tlsCertPath || ''" placeholder="/etc/sing-box/fullchain.pem" @update:model-value="setField('tlsCertPath', $event)" @typing="store.saveTyping(`sbi-cert:${item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+        <UiField :label="t('TLS 私钥路径 · tls.key_path', 'TLS Key Path')" :model-value="item.tlsKeyPath || ''" placeholder="/etc/sing-box/key.pem" @update:model-value="setField('tlsKeyPath', $event)" @typing="store.saveTyping(`sbi-key:${item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
+      </div>
     </template>
 
     <!-- Redirect / Other -->

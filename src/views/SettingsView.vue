@@ -1,9 +1,10 @@
 <script setup>
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
-import { backendDisplayName, CLIENTS } from "@/shared/model.js";
+import { UI_CLIENTS, backendDisplayName, uiClientId } from "@/shared/model.js";
 import { useI18n } from "@/composables/use-i18n.js";
 import { readUpload } from "@/utils/backup.js";
+import { preloadModal } from "@/utils/preload.js";
 import UiButton from "@/components/ui/UiButton.vue";
 import UiIcon from "@/components/ui/UiIcon.vue";
 import UiSelect from "@/components/ui/UiSelect.vue";
@@ -13,7 +14,7 @@ import SettingsAppearanceSection from "./settings/SettingsAppearanceSection.vue"
 import SettingsTemplatesSection from "./settings/SettingsTemplatesSection.vue";
 import SettingsAboutSection from "./settings/SettingsAboutSection.vue";
 
-const clientOptions = Object.entries(CLIENTS).map(([id, c]) => [id, c.name]);
+const clientOptions = Object.entries(UI_CLIENTS).map(([id, c]) => [id, c.name]);
 
 const store = useSubGraft();
 const { t, locale } = useI18n();
@@ -31,9 +32,9 @@ function setPreference(key, val) {
   }
   if (
     key === "defaultClient" &&
-    store.state.project.client === store.prefs.value.defaultClient
+    uiClientId(store.state.project.client) === store.prefs.value.defaultClient
   ) {
-    store.switchClient(val, { deferSave: true });
+    store.switchUiClient(val, { deferSave: true });
   }
   store.prefs.value[key] = val;
   store.savePrefs();
@@ -47,6 +48,10 @@ async function importBackup() {
   } catch (err) {
     store.toast(err.message);
   }
+}
+
+function prefetchModalKind(kind) {
+  void preloadModal(kind).catch(() => {});
 }
 </script>
 
@@ -88,6 +93,8 @@ async function importBackup() {
             <UiButton
               variant="soft-primary"
               size="sm"
+              @pointerenter="prefetchModalKind('backend')"
+              @focusin="prefetchModalKind('backend')"
               @click="store.openModal('backend', t('添加自定义后端', 'Add Custom Backend'), { index: -1 })"
             >
               {{ t("添加后端", "Add Backend") }}
@@ -117,6 +124,8 @@ async function importBackup() {
         </UiButton>
         <UiButton
           variant="soft-primary"
+          @pointerenter="prefetchModalKind('backup')"
+          @focusin="prefetchModalKind('backup')"
           @click="store.openModal('backup', t('Base64 完整备份', 'Full Base64 Backup'), { initialTab: 'export' })"
         >
           <UiIcon name="copy" :size="15" />

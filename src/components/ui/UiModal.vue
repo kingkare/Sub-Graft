@@ -27,33 +27,79 @@ const effectiveOpen = computed(() => {
   return props.open && hostVisible;
 });
 
+const MODAL_CLOSE_DURATION_MS = 210;
+
 const dialogRef = ref(null);
 const bodyRef = ref(null);
 const titleId = useId();
+const shown = ref(false);
+let openFrameId = 0;
+let closeTimer = null;
+
+function cancelTimers() {
+  if (openFrameId && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(openFrameId);
+    openFrameId = 0;
+  }
+  clearTimeout(closeTimer);
+  closeTimer = null;
+}
 
 watch(
   effectiveOpen,
   async (isOpen) => {
+    cancelTimers();
+    if (!isOpen) {
+      shown.value = false;
+      const el = dialogRef.value;
+      if (el?.open) {
+        closeTimer = setTimeout(() => {
+          closeTimer = null;
+          if (!effectiveOpen.value && dialogRef.value?.open) {
+            dialogRef.value.close();
+          }
+        }, MODAL_CLOSE_DURATION_MS);
+      }
+      return;
+    }
+
     await nextTick();
     const el = dialogRef.value;
-    if (!el || !el.isConnected || effectiveOpen.value !== isOpen) return;
-    if (isOpen) {
-      if (!el.open) el.showModal();
-      const candidates = bodyRef.value?.querySelectorAll(
-        'input:not([type="hidden"]):not([readonly]):not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]):not(.hidden), textarea:not([readonly]):not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]):not(.hidden)',
-      );
-      const firstInput = candidates
-        ? Array.from(candidates).find((node) => node.offsetParent !== null)
-        : null;
-      (firstInput || el).focus({ preventScroll: true });
-    } else if (el.open) {
-      el.close();
+    if (!el || !el.isConnected || !effectiveOpen.value) return;
+    const wasOpen = el.open;
+    if (!wasOpen) {
+      shown.value = false;
+      el.showModal();
+      // Commit the closed starting style before toggling data-open so the very
+      // first open transition never gets skipped by browsers.
+      void el.offsetWidth;
+    }
+    const candidates = bodyRef.value?.querySelectorAll(
+      'input:not([type="hidden"]):not([readonly]):not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]):not(.hidden), textarea:not([readonly]):not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]):not(.hidden)',
+    );
+    const firstInput = candidates
+      ? Array.from(candidates).find((node) => node.offsetParent !== null)
+      : null;
+    (firstInput || el).focus({ preventScroll: true });
+
+    if (wasOpen) {
+      shown.value = true;
+    } else if (typeof requestAnimationFrame === "function") {
+      openFrameId = requestAnimationFrame(() => {
+        openFrameId = 0;
+        if (effectiveOpen.value && dialogRef.value?.open) {
+          shown.value = true;
+        }
+      });
+    } else {
+      shown.value = true;
     }
   },
   { immediate: true },
 );
 
 onBeforeUnmount(() => {
+  cancelTimers();
   if (dialogRef.value?.open) {
     dialogRef.value.close();
   }
@@ -91,6 +137,7 @@ function onKeydown(event) {
   <dialog
     ref="dialogRef"
     tabindex="-1"
+    :data-open="shown ? 'true' : 'false'"
     :aria-labelledby="title ? titleId : undefined"
     :class="[
       'subgraft-modal m-auto flex-col overflow-hidden border border-frame-border bg-modal p-0 text-ink shadow-modal focus:outline-none open:flex',

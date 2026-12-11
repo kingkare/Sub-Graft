@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from '../src/server/server.mjs';
-import {newRule,CLIENTS} from '../src/shared/model.js';
+import {newRule,CLIENTS,UI_CLIENTS} from '../src/shared/model.js';
+import {presetUrl} from '../src/utils/presets.js';
 import {compile,compileSection,validateEditor} from '../src/shared/compiler.js';
 import {syncSectionToConfig} from '../src/shared/section-sync.js';
 import {createPreset} from '../src/server/presets.mjs';
@@ -21,7 +22,10 @@ test('static presets directory serves all client presets while legacy default-te
     assert.ok(!('surge' in CLIENTS));
     const legacy=await fetch(url+'/api/default-template?client=clash&mode=simple');
     assert.equal(legacy.status,404);
-    for(const client of Object.keys(CLIENTS))for(const mode of ['routing','simple']){
+    assert.equal(presetUrl('singbox-lx','routing'),'/presets/singbox-routing.json');
+    assert.equal(presetUrl('singbox-lx','simple'),'/presets/singbox-simple.json');
+    assert.ok(createPreset('singbox-lx','routing').lx && typeof createPreset('singbox-lx','routing').lx === 'object');
+    for(const client of Object.keys(UI_CLIENTS))for(const mode of ['routing','simple']){
       const response=await fetch(url+'/presets/'+client+'-'+mode+'.json');
       const data=await response.json();
       assert.equal(response.status,200,client+' '+mode);

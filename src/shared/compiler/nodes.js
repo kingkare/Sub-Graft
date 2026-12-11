@@ -4,6 +4,7 @@ import {
   CLIENTS,
   SUBSCRIPTION_MANUAL_ID,
   excludesSubscriptionNodes,
+  isSingboxClient,
   onlyManualNodes,
   stripNodeMeta,
   usesRemoteSubscriptions,
@@ -33,7 +34,7 @@ export function parseNodes(text, client, locale = getLocale()) {
       return n;
     });
   }
-  if (client === "singbox") {
+  if (isSingboxClient(client)) {
     const v = JSON.parse(text);
     const markEndpoint = (n, force = false) =>
       n && typeof n === "object" && (force || SINGBOX_ENDPOINT_TYPES.has(n.type))
@@ -208,7 +209,7 @@ export function mergeNodes(client, entries, reserved = []) {
     }
     return renameNode(node, label, client);
   });
-  if (!renameBySubId.size || client !== "singbox") return renamed;
+  if (!renameBySubId.size || !isSingboxClient(client)) return renamed;
   return renamed.map((node) => {
     if (typeof node.detour !== "string" || !node.detour) return node;
     const scopeIds = node._subIds?.length ? node._subIds : [SUBSCRIPTION_MANUAL_ID];
@@ -324,7 +325,7 @@ export function formatNodeFile(
   let text = "";
   if (client === "clash") {
     text = YAML.stringify({ proxies: cleanNodes });
-  } else if (client === "singbox") {
+  } else if (isSingboxClient(client)) {
     const outbounds = [];
     const endpoints = [];
     for (let idx = 0; idx < rawNodes.length; idx++) {

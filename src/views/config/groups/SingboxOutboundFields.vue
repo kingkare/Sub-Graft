@@ -2,8 +2,10 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
+import { isSingboxLx } from "@/shared/model.js";
 import { singboxDomainResolverTag } from "@/shared/compiler/shared.js";
 import { networkStrategyOptions as getNetworkStrategyOptions } from "@/utils/singbox-options.js";
+import { getSubComponent } from "@/utils/preload.js";
 import UiField from "@/components/ui/UiField.vue";
 import UiToggleRow from "@/components/ui/UiToggleRow.vue";
 import UiDisclosure from "@/components/ui/UiDisclosure.vue";
@@ -17,6 +19,10 @@ const props = defineProps({
 
 const store = useSubGraft();
 const { t } = useI18n();
+const isLx = computed(() => isSingboxLx(store.state.project.client));
+const SingboxLxOutboundFields = computed(() =>
+  isLx.value ? getSubComponent("sub:groups:singbox-lx") : null,
+);
 const c = computed(() => store.cfg.value);
 
 const networkStrategyOptions = computed(() => getNetworkStrategyOptions(t));
@@ -45,7 +51,15 @@ function setDomainResolver(next) {
 
 const isCustom = computed(() => props.item.type === "custom");
 const isDirect = computed(() => props.item.type === "direct");
+const isChain = computed(() => isLx.value && props.item.type === "chain");
 const isHysteria2 = computed(() => props.item.type === "hysteria2");
+const hasLxOutboundPanel = computed(
+  () =>
+    isLx.value &&
+    ["masque", "trusttunnel", "wireguard", "impair", "vless", "vmess", "trojan"].includes(
+      props.item.type,
+    ),
+);
 
 const obfsTypeOptions = computed(() => [
   ["none", t("禁用", "Off")],
@@ -60,11 +74,11 @@ const bbrProfileOptions = computed(() => [
   ["aggressive", "aggressive"],
 ]);
 const needsServer = computed(
-  () => !["tor", "bridge", "tailcat"].includes(props.item.type),
+  () => !["tor", "bridge", "tailcat", "impair", "chain"].includes(props.item.type),
 );
 
 const needsUserPass = computed(() =>
-  ["socks", "http", "naive", "ssh"].includes(props.item.type),
+  ["socks", "http", "naive", "ssh", "trusttunnel"].includes(props.item.type),
 );
 const needsUuid = computed(() =>
   ["vmess", "vless", "tuic"].includes(props.item.type),
@@ -85,6 +99,7 @@ const needsNetwork = computed(() =>
     "hysteria",
     "hysteria2",
     "tuic",
+    "trusttunnel",
   ].includes(props.item.type),
 );
 
@@ -298,6 +313,9 @@ const detourOptions = computed(() => {
     </UiDisclosure>
   </template>
 
+  <!-- sing-box-lx proxy chain -->
+  <component :is="SingboxLxOutboundFields" v-else-if="isChain && SingboxLxOutboundFields" :item="item" :index="index" />
+
   <!-- sing-box protocol outbounds -->
   <template v-else>
     <div
@@ -306,7 +324,7 @@ const detourOptions = computed(() => {
     >
       <template v-if="needsServer">
         <UiField
-          :label="t('服务器地址 · server', 'Server Address')"
+          :label="item.type === 'wireguard' ? t('对端地址 · peers[0].address', 'Peer Address') : t('服务器地址 · server', 'Server Address')"
           :model-value="item.server"
           :placeholder="t('例如 example.com', 'e.g. example.com')"
           @update:model-value="item.server = $event"
@@ -314,10 +332,10 @@ const detourOptions = computed(() => {
           @commit="store.endEditGroup()"
         />
         <UiField
-          :label="t('端口 · server_port', 'Server Port')"
+          :label="item.type === 'wireguard' ? t('对端端口 · peers[0].port', 'Peer Port') : t('端口 · server_port', 'Server Port')"
           :model-value="item.serverPort"
           type="number"
-          placeholder="443"
+          :placeholder="item.type === 'wireguard' ? '51820' : '443'"
           @update:model-value="item.serverPort = $event"
           @typing="store.saveTyping(`group-sp:${item.id}`, { markCustom: true })"
           @commit="store.endEditGroup()"
@@ -503,6 +521,14 @@ const detourOptions = computed(() => {
         />
       </div>
     </div>
+
+    <!-- sing-box-lx protocol & transport fields -->
+    <component
+      :is="SingboxLxOutboundFields"
+      v-if="hasLxOutboundPanel && SingboxLxOutboundFields"
+      :item="item"
+      :index="index"
+    />
 
     <UiDisclosure
       :disclosure-key="`group-proto-${item.id}`"

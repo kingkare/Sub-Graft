@@ -2,6 +2,7 @@ import { tx } from "../i18n.js";
 import {
   XRAY_EXTRA_INBOUND_TYPES,
   XRAY_SERVER_INBOUND_PROTOCOLS,
+  applyNodeOrder,
   isEntryEnabled,
   lines,
   newRule,
@@ -682,7 +683,13 @@ export function syncXray(section, parsed, c, compiledBalancers = [], options = {
         (b, idx) => b?.tag && isEntryEnabled(c, "balancers", b, idx),
       );
       const balancerTags = new Set(activeBalancers.map((b) => b.tag));
-      const effectiveNodes = options?.mode === "template" ? [] : (c.nodes || []);
+      const effectiveNodes =
+        options?.mode === "template"
+          ? []
+          : applyNodeOrder(
+              (c.nodes || []).filter((n, idx) => isEntryEnabled(c, "nodes", n, idx)),
+              c.nodeOrder,
+            );
       const firstProxyTag = effectiveNodes[0]?.tag || activeBalancers[0]?.tag || "DIRECT";
       const proxyTarget = balancerTags.has(firstProxyTag)
         ? { kind: "balancer", tag: firstProxyTag }

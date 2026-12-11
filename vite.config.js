@@ -54,7 +54,7 @@ export default defineConfig(({ mode }) => {
     plugins: [vue(), tailwindcss(), optimizeStaticDist()],
     define: {
       __SUBGRAFT_TURNSTILE__: JSON.stringify(includesTurnstile(env)),
-      __SUBGRAFT_VERSION__: JSON.stringify(pkg.version || "0.2.1"),
+      __SUBGRAFT_VERSION__: JSON.stringify(pkg.version || "0.3.0"),
     },
     resolve: {
       alias: {
@@ -75,11 +75,12 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (id.includes("/node_modules/yaml/")) return "yaml";
-            if (id.includes("/src/shared/section-sync")) return "section-sync";
+            const normalized = id.replaceAll("\\", "/");
+            if (normalized.includes("/node_modules/yaml/")) return "yaml";
+            if (normalized.includes("/src/shared/section-sync")) return "section-sync";
             if (
-              id.includes("/src/shared/compiler") ||
-              id.includes("/src/shared/xray.js")
+              normalized.includes("/src/shared/compiler") ||
+              normalized.includes("/src/shared/xray.js")
             ) {
               return "compiler";
             }

@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { subscriptionNodes, useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
+import { useSlidingIndicator } from "@/composables/use-sliding-indicator.js";
 import {
   CLIENTS,
   excludesSubscriptionNodes,
@@ -27,6 +28,7 @@ const IMPORT_ACCEPT = {
   base64: ".txt",
   clash: ".yaml,.yml,.txt",
   singbox: ".json,.txt",
+  "singbox-lx": ".json,.txt",
   xray: ".json,.txt",
   loon: ".conf,.txt",
   quantumultx: ".conf,.txt",
@@ -50,6 +52,7 @@ const importPlaceholders = computed(() => ({
   base64: t("粘贴 Base64 编码的节点订阅内容", "Paste Base64-encoded subscription content"),
   clash: t("粘贴 Clash 节点配置（包含 proxies: 或节点列表）", "Paste Clash proxy definitions or a node list"),
   singbox: t("粘贴 sing-box 出站配置（包含 outbounds 数组或单节点 JSON）", "Paste sing-box outbound JSON (list or single node)"),
+  "singbox-lx": t("粘贴 sing-box-lx 出站配置（支持 XHTTP、AmneziaWG、MASQUE、TrustTunnel 等）", "Paste sing-box-lx outbound JSON (supports XHTTP, AmneziaWG, MASQUE, TrustTunnel, etc.)"),
   xray: t("粘贴 Xray 出站配置（包含 outbounds 数组或单节点 JSON）", "Paste Xray outbound JSON (list or single node)"),
   loon: t("粘贴 Loon [Proxy] 配置段或节点行", "Paste Loon proxy entries"),
   quantumultx: t("粘贴 Quantumult X [server_local] 配置段或节点行", "Paste Quantumult X proxy entries"),
@@ -71,6 +74,12 @@ const viewClient = ref(
 const pendingSwitchClient = ref("");
 const contentRef = ref(null);
 const switchDialogRef = ref(null);
+const tabListRef = ref(null);
+const tabBtnRefs = new Map();
+function setTabBtnRef(id, el) {
+  if (el) tabBtnRefs.set(id, el);
+  else tabBtnRefs.delete(id);
+}
 let switchPreviousFocusEl = null;
 let focusTimer = null;
 let hydrateSeq = 0;
@@ -204,6 +213,12 @@ const clientTabs = computed(() =>
       hasError,
     };
   }),
+);
+
+const tabIndicator = useSlidingIndicator(
+  tabListRef,
+  () => tabBtnRefs.get(viewClient.value) || null,
+  () => [props.mode, viewClient.value, clientTabs.value.map((t) => `${t.id}:${t.badge}`).join("|")],
 );
 
 const canCopy = computed(() => Boolean(text.value.trim()));
@@ -633,45 +648,60 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- View mode: 6-client switcher + inline/remote status -->
+    <!-- View mode: client switcher + inline/remote status -->
     <template v-else>
-      <div
-        role="tablist"
-        :aria-label="t('选择要查看的客户端源文件', 'Select client node file to view')"
-        class="flex flex-none items-center gap-1 overflow-x-auto pb-0.5"
-      >
-        <button
-          v-for="tab in clientTabs"
-          :key="tab.id"
-          type="button"
-          role="tab"
-          :aria-selected="viewClient === tab.id"
-          :class="[
-            'inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 ease-subgraft',
-            viewClient === tab.id
-              ? 'border-accent-border bg-accent-soft text-accent'
-              : 'border-transparent bg-canvas text-muted hover:bg-hover hover:text-ink-strong',
-          ]"
-          @click="selectViewClient(tab.id)"
+      <div class="flex-none overflow-x-auto pb-0.5">
+        <div
+          ref="tabListRef"
+          role="tablist"
+          :aria-label="t('选择要查看的客户端源文件', 'Select client node file to view')"
+          class="relative isolate inline-flex items-center gap-0.5 rounded-[9px] bg-segment-track/85 p-[3px]"
         >
-          <span>{{ tab.name }}</span>
           <span
+            aria-hidden="true"
+            :style="tabIndicator.style.value"
             :class="[
-              'rounded-sm px-1.5 py-0.5 text-2xs tabular-nums',
-              viewClient === tab.id
-                ? 'bg-surface/80 text-accent'
-                : 'bg-segment-track text-muted',
+              'pointer-events-none absolute top-0 left-0 z-0 rounded-sm bg-segment-thumb shadow-segment-thumb',
+              tabIndicator.visible.value ? 'opacity-100' : 'opacity-0',
+              tabIndicator.animate.value
+                ? 'transition-[transform,width,height,opacity] duration-200 ease-subgraft'
+                : '',
             ]"
-          >
-            {{ tab.badge }}
-          </span>
-          <span
-            v-if="tab.hasError"
-            :aria-label="t('存在不支持的手动导入节点', 'Some manually imported nodes are unsupported')"
-            :title="t('存在不支持的手动导入节点', 'Some manually imported nodes are unsupported')"
-            class="size-1.5 rounded-full bg-warning"
           />
-        </button>
+          <button
+            v-for="tab in clientTabs"
+            :key="tab.id"
+            :ref="(el) => setTabBtnRef(tab.id, el)"
+            type="button"
+            role="tab"
+            :aria-selected="viewClient === tab.id"
+            :class="[
+              'relative z-10 inline-flex min-h-7 shrink-0 items-center gap-1.5 rounded-sm border-0 bg-transparent px-2.5 py-1 text-xs whitespace-nowrap transition-colors duration-150 ease-subgraft',
+              viewClient === tab.id
+                ? 'font-semibold text-segment-ink'
+                : 'font-medium text-muted hover:text-ink-strong',
+            ]"
+            @click="selectViewClient(tab.id)"
+          >
+            <span>{{ tab.name }}</span>
+            <span
+              :class="[
+                'rounded-sm px-1.5 py-0.5 text-2xs tabular-nums',
+                viewClient === tab.id
+                  ? 'bg-segment-track/70 text-ink-strong'
+                  : 'bg-surface/65 text-muted',
+              ]"
+            >
+              {{ tab.badge }}
+            </span>
+            <span
+              v-if="tab.hasError"
+              :aria-label="t('存在不支持的手动导入节点', 'Some manually imported nodes are unsupported')"
+              :title="t('存在不支持的手动导入节点', 'Some manually imported nodes are unsupported')"
+              class="size-1.5 rounded-full bg-warning"
+            />
+          </button>
+        </div>
       </div>
 
       <div
@@ -684,13 +714,13 @@ onBeforeUnmount(() => {
         </span>
         <span class="min-w-0 flex-1">
           <template v-if="index !== undefined">
-            {{ t(`${CLIENTS[viewClient].name} 未开启「内嵌节点」，当前显示该订阅的远程配置段。`, `Inline Nodes is off for ${CLIENTS[viewClient].name}. Showing the remote subscription entry.`) }}
+            {{ t(`${CLIENTS[viewClient].name} 当前处于「远程订阅链接」模式，显示该订阅的远程配置段。`, `${CLIENTS[viewClient].name} is in Remote Subscription mode. Showing the remote subscription entry.`) }}
           </template>
           <template v-else>
             {{
               t(
-                `${CLIENTS[viewClient].name} 未开启「内嵌节点」，当前显示远程订阅配置段${nodeFile.localCount ? `（含 ${nodeFile.localCount} 个手动导入节点）` : ""}；开启「内嵌节点」后可查看并编辑内联节点。`,
-                `Inline Nodes is off for ${CLIENTS[viewClient].name}. Showing remote subscription entries${nodeFile.localCount ? ` (plus ${nodeFile.localCount} manual node(s))` : ""}. Enable Inline Nodes to view and edit inline nodes.`,
+                `${CLIENTS[viewClient].name} 当前处于「远程订阅链接」模式，显示远程订阅配置段${nodeFile.localCount ? `（含 ${nodeFile.localCount} 个手动导入节点）` : ""}；切换到「内嵌节点」后可查看并编辑内联节点。`,
+                `${CLIENTS[viewClient].name} is in Remote Subscription mode. Showing remote subscription entries${nodeFile.localCount ? ` (plus ${nodeFile.localCount} manual node(s))` : ""}. Switch to Inline Nodes to view and edit inline nodes.`,
               )
             }}
           </template>
@@ -706,7 +736,7 @@ onBeforeUnmount(() => {
           {{ t("仅含手动节点", "Manual Nodes Only") }}
         </span>
         <span class="min-w-0 flex-1">
-          {{ t("Shadowrocket 已关闭「包含订阅节点」，配置仅嵌入手动导入的单节点；订阅节点请在 Shadowrocket 客户端自行添加。", "Include Subscription Nodes is off for Shadowrocket. Only manually imported nodes are embedded; add subscriptions directly in Shadowrocket.") }}
+          {{ t("Shadowrocket 当前处于「仅含手动节点」模式，配置仅嵌入手动导入的单节点；订阅节点请在 Shadowrocket 客户端自行添加，或切换到「包含订阅节点」。", "Shadowrocket is in Manual Nodes Only mode. Only manually imported nodes are embedded; add subscriptions in Shadowrocket or switch to Include Subscription Nodes.") }}
         </span>
       </div>
 

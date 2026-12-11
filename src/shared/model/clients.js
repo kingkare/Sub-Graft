@@ -3,6 +3,13 @@ import { getLocale, isEnglish, tx } from "../i18n.js";
 export const CLIENTS = {
   clash: { name: "Clash", ext: "yaml", mitm: false, ruleSetNames: true, remoteSubscriptions: true },
   singbox: { name: "sing-box", ext: "json", mitm: false, ruleSetNames: true },
+  "singbox-lx": {
+    name: "sing-box-lx",
+    ext: "json",
+    mitm: false,
+    ruleSetNames: true,
+    parent: "singbox",
+  },
   xray: { name: "Xray", ext: "json", mitm: false },
   loon: { name: "Loon", ext: "conf", mitm: true, ruleSetNames: true, remoteSubscriptions: true },
   quantumultx: {
@@ -14,6 +21,30 @@ export const CLIENTS = {
   },
   shadowrocket: { name: "Shadowrocket", ext: "conf", mitm: true, optionalSubscriptionNodes: true },
 };
+
+export const UI_CLIENTS = Object.freeze(
+  Object.fromEntries(Object.entries(CLIENTS).filter(([, meta]) => !meta.parent)),
+);
+
+export function isSingboxClient(client) {
+  return client === "singbox" || client === "singbox-lx";
+}
+
+export function isSingboxLx(client) {
+  return client === "singbox-lx";
+}
+
+export function uiClientId(client) {
+  return Object.hasOwn(CLIENTS, client) ? CLIENTS[client].parent || client : client;
+}
+
+export function clientVariants(client) {
+  const base = uiClientId(client);
+  const list = Object.entries(CLIENTS)
+    .filter(([id, meta]) => id === base || meta.parent === base)
+    .map(([id]) => id);
+  return list.length > 1 ? list : [];
+}
 
 export function supportsRemoteSubscriptions(client) {
   return Object.hasOwn(CLIENTS, client) && CLIENTS[client].remoteSubscriptions === true;
@@ -131,6 +162,20 @@ export const SINGBOX_SNIFF_PROTOCOLS = [
   "ntp",
 ];
 
+export const SINGBOX_LX_EXTRA_SNIFF_PROTOCOLS = [
+  "wireguard",
+  "openvpn",
+  "ike",
+  "tailscale",
+  "sip",
+];
+
+export function singboxSniffProtocols(client = "singbox") {
+  return isSingboxLx(client)
+    ? [...SINGBOX_SNIFF_PROTOCOLS, ...SINGBOX_LX_EXTRA_SNIFF_PROTOCOLS]
+    : SINGBOX_SNIFF_PROTOCOLS;
+}
+
 export const XRAY_SNIFF_PROTOCOLS = [
   "http",
   "tls",
@@ -188,8 +233,27 @@ const SINGBOX_OUTBOUND_TYPES_EN = [
   ["custom", "Custom JSON Outbound"],
 ];
 
-export function singboxOutboundTypes(locale = getLocale()) {
-  return isEnglish(locale) ? SINGBOX_OUTBOUND_TYPES_EN : SINGBOX_OUTBOUND_TYPES;
+const SINGBOX_LX_OUTBOUND_TYPES = [
+  ["chain", "chain（代理链）"],
+  ["masque", "masque（MASQUE / WARP）"],
+  ["trusttunnel", "trusttunnel（TrustTunnel）"],
+  ["wireguard", "wireguard（WireGuard / AmneziaWG）"],
+  ["impair", "impair（网络损伤测试）"],
+];
+
+const SINGBOX_LX_OUTBOUND_TYPES_EN = [
+  ["chain", "Proxy Chain"],
+  ["masque", "MASQUE / WARP"],
+  ["trusttunnel", "TrustTunnel"],
+  ["wireguard", "WireGuard / AmneziaWG"],
+  ["impair", "Network Impair"],
+];
+
+export function singboxOutboundTypes(locale = getLocale(), client = "singbox") {
+  const base = isEnglish(locale) ? SINGBOX_OUTBOUND_TYPES_EN : SINGBOX_OUTBOUND_TYPES;
+  if (!isSingboxLx(client)) return base;
+  const lx = isEnglish(locale) ? SINGBOX_LX_OUTBOUND_TYPES_EN : SINGBOX_LX_OUTBOUND_TYPES;
+  return [...base.slice(0, -1), ...lx, base.at(-1)];
 }
 
 export const SINGBOX_GROUP_TYPES = new Set(["select", "url-test"]);
@@ -266,8 +330,19 @@ const SINGBOX_INBOUND_TYPES_EN = [
   ["tproxy", "TProxy (Linux)"],
 ];
 
-export function singboxInboundTypes(locale = getLocale()) {
-  return isEnglish(locale) ? SINGBOX_INBOUND_TYPES_EN : SINGBOX_INBOUND_TYPES;
+const SINGBOX_LX_INBOUND_TYPES = [
+  ["trusttunnel", "TrustTunnel（H2 / H3）"],
+];
+
+const SINGBOX_LX_INBOUND_TYPES_EN = [
+  ["trusttunnel", "TrustTunnel (H2 / H3)"],
+];
+
+export function singboxInboundTypes(locale = getLocale(), client = "singbox") {
+  const base = isEnglish(locale) ? SINGBOX_INBOUND_TYPES_EN : SINGBOX_INBOUND_TYPES;
+  if (!isSingboxLx(client)) return base;
+  const lx = isEnglish(locale) ? SINGBOX_LX_INBOUND_TYPES_EN : SINGBOX_LX_INBOUND_TYPES;
+  return [...base, ...lx];
 }
 
 export const CLASH_LISTENER_TYPES = [
@@ -378,7 +453,7 @@ export function ruleTypeField(type, client) {
     user: "user",
     process_name: "process",
   };
-  if (client === "singbox") return type === "ruleset" ? "rule_set" : type;
+  if (isSingboxClient(client)) return type === "ruleset" ? "rule_set" : type;
   if (client === "xray") return xrayFields[type] || type;
   if (client === "quantumultx") return qxFields[type] || ruleFields[type] || type;
   if ((client === "loon" || client === "shadowrocket") && type === "port") return "DEST-PORT";
@@ -438,12 +513,12 @@ export function ruleTypesFor(client, locale = getLocale()) {
     "ip_cidr",
     "port",
   ];
-  if (["clash", "singbox"].includes(client)) {
+  if (client === "clash" || isSingboxClient(client)) {
     supported.push("domain_regex", "process_name", "network", "protocol");
   }
   if (client === "clash") supported.push("geosite");
-  if (client === "singbox") supported.push("clash_mode");
-  if (client !== "singbox") supported.push("geoip");
+  if (isSingboxClient(client)) supported.push("clash_mode");
+  if (!isSingboxClient(client)) supported.push("geoip");
   if (["loon", "shadowrocket", "quantumultx"].includes(client))
     supported.push("user_agent");
   return supported.map((type) => [type, ruleTypeLabel(type, client, locale)]);
@@ -619,7 +694,7 @@ export function compatible(file, client) {
   const ext = file.ext.toLowerCase();
   if (client === "clash")
     return ["mrs", "yaml", "yml", "list", "txt"].includes(ext);
-  if (client === "singbox") return ["srs", "json"].includes(ext);
+  if (isSingboxClient(client)) return ["srs", "json"].includes(ext);
   return ext === "list";
 }
 

@@ -4,13 +4,14 @@ import {
   CLIENTS,
   applyTemplate,
   clone,
+  defaultSingboxLx,
   publicTemplate,
   supportsOptionalSubscriptionNodes,
   supportsRemoteSubscriptions,
   templateDisplayName,
   uid,
 } from "../../shared/model.js";
-import { fetchBuiltinPreset } from "../../utils/presets.js";
+import { fetchBuiltinPreset, prefetchBuiltinPreset } from "../../utils/presets.js";
 import { saveUnhydratedClients } from "./state.js";
 
 export function createTemplateController({
@@ -208,9 +209,55 @@ export function createTemplateController({
     }
   }
 
+  async function copyFromSingbox() {
+    if (state.project.client !== "singbox-lx") return;
+    if (unhydratedClients.has("singbox")) {
+      await hydrateInitialPreset("singbox");
+    }
+    const src = state.project.clients.singbox;
+    const dst = state.project.clients["singbox-lx"];
+    if (!src || !dst) return;
+    const copied = clone(src);
+    copied.nodes = dst.nodes || [];
+    copied.nodeWarnings = dst.nodeWarnings || [];
+    copied.lx = { ...defaultSingboxLx(), ...(dst.lx || {}) };
+    copied.templateId = "custom";
+    copied.templateName = tr("来自 sing-box 的副本", "Copied from sing-box");
+    markClientHydrated("singbox-lx");
+    state.project.clients["singbox-lx"] = copied;
+    state.configRevision++;
+    clearPreviewState("singbox-lx");
+    save({ immediatePersist: true, editedClient: "singbox-lx" });
+    toast(
+      tr(
+        "已从原版 sing-box 复制配置，可继续调整 LX 专属项。",
+        "Copied config from vanilla sing-box; you can now tune LX-only options.",
+      ),
+    );
+  }
+
+  function prefetchPreset(
+    client = state.project.client,
+    mode = "simple",
+    { onlyIfUnhydrated = false } = {},
+  ) {
+    if (!Object.hasOwn(CLIENTS, client)) return Promise.resolve(false);
+    if (onlyIfUnhydrated && !unhydratedClients.has(client)) {
+      return Promise.resolve(false);
+    }
+    if (presetCache.has(client + ":" + mode)) {
+      return Promise.resolve(true);
+    }
+    return prefetchBuiltinPreset(client, mode, {
+      cache: presetCache,
+      locale: currentLocale(),
+    });
+  }
+
   return {
     installTemplate,
     hydrateInitialPreset,
+    prefetchPreset,
     markClientHydrated,
     markAllHydrated,
     chooseTemplate,
@@ -218,5 +265,6 @@ export function createTemplateController({
     saveCustomTemplate,
     newBlankTemplate,
     createFromTemplate,
+    copyFromSingbox,
   };
 }

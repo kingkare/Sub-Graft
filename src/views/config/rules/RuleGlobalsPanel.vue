@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
+import { isSingboxClient } from "@/shared/model.js";
 import { singboxDomainResolverTag } from "@/shared/compiler/shared.js";
 import {
   networkStrategyOptions as getNetworkStrategyOptions,
@@ -14,6 +15,7 @@ import UiDisclosure from "@/components/ui/UiDisclosure.vue";
 const store = useSubGraft();
 const { t } = useI18n();
 const client = computed(() => store.state.project.client);
+const isSingbox = computed(() => isSingboxClient(client.value));
 const c = computed(() => store.cfg.value);
 const rt = computed(() => c.value.route || {});
 
@@ -22,7 +24,7 @@ function updateRoute(key, value) {
 }
 
 const finalPolicyOptions = computed(() =>
-  store.policies({ excludeReject: client.value === "singbox" }),
+  store.policies({ excludeReject: isSingbox.value }),
 );
 
 const ruleDownloadOptions = computed(() =>
@@ -67,7 +69,7 @@ const networkStrategyOptions = computed(() => getNetworkStrategyOptions(t));
         />
       </div>
 
-      <div v-if="client === 'singbox'" class="min-w-[260px] flex-1 sm:max-w-xs">
+      <div v-if="isSingbox" class="min-w-[260px] flex-1 sm:max-w-xs">
         <UiField
           :label="t('规则集下载', 'Ruleset Download Outbound')"
           :model-value="c.ruleDownload || 'PROXY'"
@@ -92,7 +94,7 @@ const networkStrategyOptions = computed(() => getNetworkStrategyOptions(t));
     </div>
 
     <UiDisclosure
-      v-if="client === 'singbox'"
+      v-if="isSingbox"
       disclosure-key="singbox-route-options"
       :title="t('路由全局选项 · route', 'Global Routing Options')"
     >

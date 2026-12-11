@@ -1,5 +1,5 @@
 import { computed, markRaw, reactive } from "vue";
-import { CLIENTS, hasBuiltinBackendDefault, newBuiltinBackend, newProject, validateProject } from "../../shared/model.js";
+import { CLIENTS, hasBuiltinBackendDefault, isSingboxClient, newBuiltinBackend, newProject, validateProject } from "../../shared/model.js";
 import { parseBackendQueryParam } from "../../utils/api.js";
 import { resolveLocale } from "../../shared/i18n.js";
 import { availableNavItems } from "../../utils/nav.js";
@@ -70,6 +70,7 @@ export function saveNavState(state) {
         appView: state.appView,
         page: state.page,
         client: state.project?.client,
+        lastSingboxVariant: state.lastSingboxVariant,
         tabs,
       }),
     );
@@ -87,13 +88,15 @@ function loadProjectState() {
     if (!raw) {
       return { project: newProject(), unhydrated: new Set(Object.keys(CLIENTS)) };
     }
-    const project = validateProject(JSON.parse(raw));
+    const rawParsed = JSON.parse(raw);
+    const project = validateProject(rawParsed);
     const savedUnhydrated = JSON.parse(localStorage.getItem(UNHYDRATED_STORAGE_KEY) || "[]");
     const unhydrated = new Set(
       Array.isArray(savedUnhydrated)
         ? savedUnhydrated.filter((id) => Object.hasOwn(CLIENTS, id))
         : [],
     );
+    if (!rawParsed?.clients?.["singbox-lx"]) unhydrated.add("singbox-lx");
     return { project, unhydrated };
   } catch {
     return { project: newProject(), unhydrated: new Set(Object.keys(CLIENTS)) };
@@ -151,6 +154,11 @@ export function createSubGraftState() {
     project: initialProject,
     appView: initialAppView,
     page: initialPage,
+    lastSingboxVariant: isSingboxClient(initialProject.client)
+      ? initialProject.client
+      : isSingboxClient(savedNav?.lastSingboxVariant)
+        ? savedNav.lastSingboxVariant
+        : "singbox",
     expandedEntries: new Set(),
     workspaceTabs: initialTabs,
     tabVersion: 0,
@@ -160,7 +168,7 @@ export function createSubGraftState() {
     pendingMitmHostIndex: null,
 
     // Repository / rule picker state
-    repoId: initialProject.client === "singbox" ? "sing" : "meta",
+    repoId: isSingboxClient(initialProject.client) ? "sing" : "meta",
     repoFiles: markRaw([]),
     repoFolders: markRaw([]),
     repoFolder: "",

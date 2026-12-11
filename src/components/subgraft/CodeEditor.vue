@@ -885,6 +885,9 @@ onMounted(() => {
   if (!props.readonly && props.modelValue) {
     scheduleCheck(props.modelValue);
   }
+  if (!props.readonly && props.format !== "text") {
+    void loadEditorCompletion().catch(() => {});
+  }
 });
 
 onBeforeUnmount(() => {

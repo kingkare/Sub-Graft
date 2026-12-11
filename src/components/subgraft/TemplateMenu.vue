@@ -4,6 +4,7 @@ import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import { selectedTemplate } from "@/shared/model.js";
 import { groupedTemplates } from "@/utils/presets.js";
+import { preloadAppRoute, preloadModal } from "@/utils/preload.js";
 import UiIcon from "@/components/ui/UiIcon.vue";
 
 const props = defineProps({
@@ -24,6 +25,18 @@ const customTemplates = computed(() =>
     (t) => t.client === store.state.project.client,
   ),
 );
+
+function prefetchTemplate(id) {
+  void store.prefetchPreset(store.state.project.client, id);
+}
+
+function prefetchModal(kind) {
+  void preloadModal(kind).catch(() => {});
+}
+
+function prefetchSettings() {
+  void preloadAppRoute("settings").catch(() => {});
+}
 
 async function onChooseTemplate(id) {
   props.close();
@@ -50,6 +63,8 @@ async function onChooseTemplate(id) {
           ? 'bg-hover font-semibold text-ink-strong'
           : '',
       ]"
+      @pointerenter="prefetchTemplate(tpl.id)"
+      @focusin="prefetchTemplate(tpl.id)"
       @click="onChooseTemplate(tpl.id)"
     >
       <span class="truncate">{{ tpl.name }}</span>
@@ -94,6 +109,8 @@ async function onChooseTemplate(id) {
       type="button"
       role="menuitem"
       class="subgraft-menu-item justify-start"
+      @pointerenter="prefetchModal('save-template')"
+      @focusin="prefetchModal('save-template')"
       @click="close(); store.openModal('save-template', t('保存为自定义模板', 'Save as Custom Template'))"
     >
       <UiIcon name="save" :size="14" class="text-muted" />
@@ -104,6 +121,8 @@ async function onChooseTemplate(id) {
       type="button"
       role="menuitem"
       class="subgraft-menu-item justify-start"
+      @pointerenter="prefetchModal('reset-template')"
+      @focusin="prefetchModal('reset-template')"
       @click="close(); store.openModal('reset-template', t('恢复模板默认值', 'Reset Template to Defaults'))"
     >
       <UiIcon name="refresh" :size="14" class="text-muted" />
@@ -122,6 +141,8 @@ async function onChooseTemplate(id) {
       type="button"
       role="menuitem"
       class="subgraft-menu-item justify-start"
+      @pointerenter="prefetchSettings"
+      @focusin="prefetchSettings"
       @click="close(); store.navigate('settings')"
     >
       <UiIcon name="settings" :size="14" class="text-muted" />

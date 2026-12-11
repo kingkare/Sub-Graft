@@ -2,7 +2,7 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
-import { isEntryEnabled } from "@/shared/model.js";
+import { isEntryEnabled, isSingboxLx, lines } from "@/shared/model.js";
 import {
   SINGBOX_SERVERLESS_DNS_TYPES,
   singboxDnsSupportsDialer,
@@ -14,6 +14,8 @@ import {
   resolverOptions as getResolverOptions,
 } from "@/utils/singbox-options.js";
 import UiField from "@/components/ui/UiField.vue";
+import UiMultiSelect from "@/components/ui/UiMultiSelect.vue";
+import FormattedLabel from "@/components/ui/FormattedLabel.vue";
 import UiEntryCard from "@/components/ui/UiEntryCard.vue";
 import UiEntryList from "@/components/ui/UiEntryList.vue";
 import UiSwitch from "@/components/ui/UiSwitch.vue";
@@ -23,10 +25,17 @@ import UiIcon from "@/components/ui/UiIcon.vue";
 
 const store = useSubGraft();
 const { t } = useI18n();
+const isLx = computed(() => isSingboxLx(store.state.project.client));
 const c = computed(() => store.cfg.value);
 const d = computed(() => c.value.dns);
 
 const INTERFACE_DNS_TYPES = new Set(["dhcp", "mdns"]);
+
+const dnsGroupModeOptions = computed(() => [
+  ["stable", t("stable（稳定保持）", "Stable")],
+  ["fastest", t("fastest（最快优先）", "Fastest")],
+  ["parallel", t("parallel（并发查询）", "Parallel")],
+]);
 
 const serverTypeOptions = computed(() => [
   ["udp", "UDP"],
@@ -35,6 +44,7 @@ const serverTypeOptions = computed(() => [
   ["tls", "DoT · TLS"],
   ["quic", "DoQ · QUIC"],
   ["h3", "DoH3"],
+  ...(isLx.value ? [["group", t("Group · DNS 服务器组 (LX)", "DNS Server Group (LX)")]] : []),
   ["local", t("系统解析", "System Resolver")],
   ["hosts", t("Hosts · 静态映射", "Hosts (Static)")],
   ["dhcp", t("DHCP · 自动发现", "DHCP (Auto)")],
@@ -56,6 +66,13 @@ function isServerlessDnsType(type) {
 }
 
 function serverPreview(s) {
+  if (s.type === "group") {
+    const members = Array.isArray(s.groupServers) ? s.groupServers : lines(s.groupServers);
+    return (
+      [s.groupMode || "stable", members.join(", ")].filter(Boolean).join(" · ") ||
+      t("DNS 服务器组", "DNS Server Group")
+    );
+  }
   if (s.type === "fakeip") return s.inet4 || s.inet6 || "FakeIP";
   if (s.type === "local") return t("系统解析", "System Resolver");
   if (s.type === "hosts") {
@@ -73,6 +90,18 @@ function serverPreview(s) {
 
 function resolverOptionsFor(s) {
   return getResolverOptions(c.value, { excludeId: s.id });
+}
+
+function groupServerMemberOptionsFor(s) {
+  return (d.value.servers || [])
+    .filter((other) => other && other.id !== s.id && other.tag && other.type !== "fakeip")
+    .map((other) => other.tag);
+}
+
+function hostsServerOptionsFor(s) {
+  return (d.value.servers || [])
+    .filter((other) => other && other.id !== s.id && other.tag && other.type === "hosts")
+    .map((other) => other.tag);
 }
 
 function setServerResolver(server, next) {
@@ -106,12 +135,24 @@ const serverEntries = computed(() =>
       supportsDialer,
       resolverTag: supportsDialer ? singboxDomainResolverTag(s.resolver) : "",
       resolverOptions: supportsDialer ? resolverOptionsFor(s) : [],
+      groupMemberOptions: s.type === "group" ? groupServerMemberOptionsFor(s) : [],
+      groupHostOptions: s.type === "group" ? hostsServerOptionsFor(s) : [],
     };
   }),
 );
 
 function onServerTypeChange(server, nextType) {
   server.type = nextType;
+  if (nextType !== "group") {
+    delete server.groupServers;
+    delete server.groupMode;
+    delete server.errorTtl;
+    delete server.winTtl;
+    delete server.groupHosts;
+  } else {
+    server.groupServers ??= [];
+    server.groupMode ??= "stable";
+  }
   if (nextType !== "fakeip") {
     delete server.inet4;
     delete server.inet6;
@@ -196,7 +237,59 @@ function onServerTypeChange(server, nextType) {
               @update:model-value="onServerTypeChange(entry.item, $event)"
             />
 
-            <template v-if="entry.item.type === 'fakeip'">
+            <template v-if="isLx && entry.item.type === 'group'">
+              <div class="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
+                <div class="inline-flex flex-wrap items-baseline gap-x-1 text-sm leading-snug font-medium text-ink">
+                  <FormattedLabel :text="t('成员服务器 · servers', 'Member Servers')" />
+                </div>
+                <UiMultiSelect
+                  :model-value="Array.isArray(entry.item.groupServers) ? entry.item.groupServers : lines(entry.item.groupServers)"
+                  :options="entry.groupMemberOptions"
+                  :placeholder="t('选择至少 1 个 DNS 服务器', 'Select at least 1 DNS server')"
+                  :aria-label="t('DNS 组成员服务器', 'DNS group member servers')"
+                  @update:model-value="entry.item.groupServers = $event || []; store.save({ markCustom: true })"
+                />
+              </div>
+              <UiField
+                :label="t('选择模式 · mode', 'Selection Mode')"
+                :model-value="entry.item.groupMode || 'stable'"
+                :options="dnsGroupModeOptions"
+                inline
+                compact
+                @update:model-value="entry.item.groupMode = $event"
+                @commit="store.save({ markCustom: true })"
+              />
+              <UiField
+                :label="t('失败冷却时间 · error_ttl', 'Error TTL')"
+                :model-value="entry.item.errorTtl || ''"
+                placeholder="2m"
+                @update:model-value="entry.item.errorTtl = $event"
+                @typing="store.saveTyping(`sbs-ettl:${entry.item.id}`, { markCustom: true })"
+                @commit="store.endEditGroup()"
+              />
+              <UiField
+                v-if="entry.item.groupMode === 'fastest'"
+                :label="t('胜出记忆时间 · win_ttl', 'Win TTL (fastest)')"
+                :model-value="entry.item.winTtl || ''"
+                placeholder="5m"
+                @update:model-value="entry.item.winTtl = $event"
+                @typing="store.saveTyping(`sbs-wttl:${entry.item.id}`, { markCustom: true })"
+                @commit="store.endEditGroup()"
+              />
+              <div v-if="entry.groupHostOptions.length" class="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
+                <div class="inline-flex flex-wrap items-baseline gap-x-1 text-sm leading-snug font-medium text-ink">
+                  <FormattedLabel :text="t('优先本地 Hosts · hosts（可选）', 'Local Hosts Servers (Optional)')" />
+                </div>
+                <UiMultiSelect
+                  :model-value="Array.isArray(entry.item.groupHosts) ? entry.item.groupHosts : lines(entry.item.groupHosts)"
+                  :options="entry.groupHostOptions"
+                  :placeholder="t('优先查询的 hosts 类型服务器', 'Hosts-type servers checked first')"
+                  :aria-label="t('DNS 组 Hosts 服务器', 'DNS group hosts servers')"
+                  @update:model-value="entry.item.groupHosts = $event || []; store.save({ markCustom: true })"
+                />
+              </div>
+            </template>
+            <template v-else-if="entry.item.type === 'fakeip'">
               <UiField :label="t('IPv4 地址段', 'IPv4 Range')" :model-value="entry.item.inet4" placeholder="198.18.0.0/15" @update:model-value="entry.item.inet4 = $event" @typing="store.saveTyping(`sbs-i4:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
               <UiField :label="t('IPv6 地址段', 'IPv6 Range')" :model-value="entry.item.inet6" placeholder="fc00::/18" @update:model-value="entry.item.inet6 = $event" @typing="store.saveTyping(`sbs-i6:${entry.item.id}`, { markCustom: true })" @commit="store.endEditGroup()" />
             </template>

@@ -1,13 +1,16 @@
 <script setup>
 import { computed } from "vue";
+import { uiClientId } from "@/shared/model.js";
 
 const props = defineProps({
   client: { type: String, required: true },
   size: { type: String, default: "md" }, // sm (24px) | md (28px) | lg (32px)
 });
 
+const iconClient = computed(() => uiClientId(props.client));
+
 const src = computed(
-  () => `${import.meta.env.BASE_URL}client-icons/${props.client}.webp`,
+  () => `${import.meta.env.BASE_URL}client-icons/${iconClient.value}.webp`,
 );
 
 const sizeClass = computed(
@@ -20,7 +23,7 @@ const sizeClass = computed(
 );
 
 const imgSize = computed(() => {
-  if (props.client === "xray") return props.size === "sm" ? 20 : 22;
+  if (iconClient.value === "xray") return props.size === "sm" ? 20 : 22;
   return ({ sm: 24, md: 28, lg: 32 })[props.size] || 28;
 });
 </script>
@@ -30,7 +33,7 @@ const imgSize = computed(() => {
     :class="[
       'inline-flex flex-none items-center justify-center overflow-hidden',
       sizeClass,
-      client === 'quantumultx' ? '' : 'dark:bg-white dark:p-0.5',
+      iconClient === 'quantumultx' ? '' : 'dark:bg-white dark:p-0.5',
     ]"
     aria-hidden="true"
   >
@@ -42,7 +45,7 @@ const imgSize = computed(() => {
       decoding="async"
       :class="[
         'block max-h-full max-w-full object-contain',
-        client === 'xray' ? (size === 'sm' ? 'size-5' : 'size-5.5') : 'size-full',
+        iconClient === 'xray' ? (size === 'sm' ? 'size-5' : 'size-5.5') : 'size-full',
       ]"
     />
   </span>

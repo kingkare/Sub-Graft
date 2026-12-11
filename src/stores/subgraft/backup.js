@@ -4,6 +4,7 @@ import {
   CLIENTS,
   SUBSCRIPTION_MANUAL_ID,
   clone,
+  isSingboxClient,
   stripSecrets,
   validateProject,
 } from "../../shared/model.js";
@@ -124,25 +125,43 @@ export function createBackupController({
     validated.preferences ??= defaultPreferences();
     if (full && imported?.clients && typeof imported.clients === "object") {
       for (const id of Object.keys(CLIENTS)) {
-        const rawNodes = imported.clients[id]?.nodes;
-        if (!Array.isArray(rawNodes) || !rawNodes.length) continue;
-        const cleanNodes = rawNodes
-          .slice(0, MAX_IMPORTED_NODES)
-          .map(stripNodeMeta)
-          .filter(Boolean);
-        if (cleanNodes.length) {
-          validated.clients[id].nodes = tagNodesWithSub(
-            cleanNodes,
-            SUBSCRIPTION_MANUAL_ID,
-          );
+        const rawClient = imported.clients[id];
+        if (!rawClient || typeof rawClient !== "object") continue;
+        const rawNodes = rawClient.nodes;
+        if (Array.isArray(rawNodes) && rawNodes.length) {
+          const cleanNodes = rawNodes
+            .slice(0, MAX_IMPORTED_NODES)
+            .map(stripNodeMeta)
+            .filter(Boolean);
+          if (cleanNodes.length) {
+            validated.clients[id].nodes = tagNodesWithSub(
+              cleanNodes,
+              SUBSCRIPTION_MANUAL_ID,
+            );
+          }
+        }
+        if (id === "xray" && Array.isArray(rawClient.nodeOrder)) {
+          const cleanOrder = rawClient.nodeOrder
+            .map((tag) => String(tag ?? "").trim())
+            .filter(Boolean)
+            .slice(0, MAX_IMPORTED_NODES);
+          if (cleanOrder.length) validated.clients[id].nodeOrder = cleanOrder;
+        }
+        if (rawClient.entryEnabled && typeof rawClient.entryEnabled === "object" && !Array.isArray(rawClient.entryEnabled)) {
+          for (const [k, v] of Object.entries(rawClient.entryEnabled)) {
+            if (!UNSAFE_KEYS.has(k) && k.startsWith("nodes:") && typeof v === "boolean") {
+              validated.clients[id].entryEnabled[k] = v;
+            }
+          }
         }
       }
     }
-    const nextRepoId = validated.client === "singbox" ? "sing" : "meta";
+    const nextRepoId = isSingboxClient(validated.client) ? "sing" : "meta";
     const changedBackend = state.project.backend !== validated.backend;
     const changedRepo = state.repoId !== nextRepoId;
     markAllHydrated?.();
     state.project = validated;
+    if (isSingboxClient(validated.client)) state.lastSingboxVariant = validated.client;
     state.editedSources.clear();
     state.expandedEntries.clear();
     state.pendingDnsServer = null;

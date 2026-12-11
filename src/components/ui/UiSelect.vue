@@ -19,7 +19,7 @@ const props = defineProps({
   size: { type: String, default: "md" }, // sm | md
 });
 
-const emit = defineEmits(["update:modelValue", "change"]);
+const emit = defineEmits(["update:modelValue", "change", "option-intent"]);
 const { t, isEn } = useI18n();
 const resolvedPlaceholder = computed(() => props.placeholder || t("请选择", "Select"));
 
@@ -136,6 +136,8 @@ function handleKeydown(event) {
     if (!len) return;
     activeIndex.value =
       (activeIndex.value + (event.key === "ArrowDown" ? 1 : len - 1)) % len;
+    const nextOpt = normalized.value[activeIndex.value];
+    if (nextOpt) emit("option-intent", nextOpt[0]);
     scrollActiveOptionIntoView();
     return;
   }
@@ -241,7 +243,8 @@ function handleKeydown(event) {
           idx === activeIndex ? 'bg-hover text-ink-strong' : '',
         ]"
         @click="selectValue(val)"
-        @mouseenter="activeIndex = idx"
+        @mouseenter="activeIndex = idx; emit('option-intent', val)"
+        @pointerdown="emit('option-intent', val)"
       >
         <span class="flex min-w-0 flex-1 items-center gap-2">
           <span class="min-w-0 truncate leading-5">{{ label }}</span>

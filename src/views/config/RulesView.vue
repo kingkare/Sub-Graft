@@ -5,6 +5,7 @@ import { useI18n } from "@/composables/use-i18n.js";
 import {
   CLIENTS,
   isEntryEnabled,
+  isSingboxClient,
   ruleTypeField,
   singboxRuleAction,
 } from "@/shared/model.js";
@@ -130,10 +131,11 @@ const ruleEntries = computed(() =>
         targetBadge: meta.targetBadge,
       };
     }
-    const action = client.value === "singbox" ? ruleAction(r) : "";
-    const actionValue = client.value === "singbox" ? ruleActionValue(r) : "";
+    const isSb = isSingboxClient(client.value);
+    const action = isSb ? ruleAction(r) : "";
+    const actionValue = isSb ? ruleActionValue(r) : "";
     const targetBadge =
-      client.value === "singbox"
+      isSb
         ? action === "route"
           ? r.policy || ""
           : action === "bypass"

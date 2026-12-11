@@ -2,6 +2,7 @@ import { markRaw, toRaw } from "vue";
 import { resolveLocale, tx } from "../../shared/i18n.js";
 import {
   SUBSCRIPTION_MANUAL_ID,
+  applyNodeOrder,
   clone,
   embedsSubscriptionNodes,
   excludesSubscriptionNodes,
@@ -23,7 +24,7 @@ const LARGE_COMPILE_DEBOUNCE_MS = 250;
 const LARGE_NODE_THRESHOLD = 200;
 
 let sectionSyncModulePromise;
-function loadSectionSync() {
+export function loadSectionSync() {
   sectionSyncModulePromise ??= import("../../shared/section-sync.js").catch((err) => {
     sectionSyncModulePromise = undefined;
     throw err;
@@ -96,6 +97,9 @@ export function createPreviewController({
     } else {
       const entries = inlineNodeEntries(state.project.subscriptions, client, existingNodes, tr("手工节点", "Manual Nodes"));
       config.nodes = mergeNodes(client, entries, reserved);
+    }
+    if (client === "xray" && Array.isArray(config.nodeOrder) && config.nodeOrder.length) {
+      config.nodes = applyNodeOrder(config.nodes, config.nodeOrder);
     }
     return { config, remoteSubscriptions };
   }

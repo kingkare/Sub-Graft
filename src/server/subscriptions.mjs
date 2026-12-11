@@ -4,6 +4,7 @@ import {
   SUBSCRIPTION_MANUAL_ID,
   embedsSubscriptionNodes,
   excludesSubscriptionNodes,
+  isSingboxClient,
 } from '../shared/model/clients.js';
 import { onlyManualNodes, withoutRemoteNodes } from '../shared/model/entries.js';
 import { isObjectConfig } from '../shared/section-meta.js';
@@ -12,7 +13,14 @@ import { clashToXray } from '../shared/xray.js';
 import { PROXY_UTILS_SHA256 } from './proxy-utils-meta.mjs';
 import { upstreamUrl } from './upstream-policy.mjs';
 
-const targets = { clash: 'ClashMeta', singbox: 'sing-box', loon: 'Loon', quantumultx: 'QX', shadowrocket: 'Surge' };
+const targets = {
+  clash: 'ClashMeta',
+  singbox: 'sing-box',
+  'singbox-lx': 'sing-box',
+  loon: 'Loon',
+  quantumultx: 'QX',
+  shadowrocket: 'Surge',
+};
 const statKeys = ['upload', 'download', 'total', 'expire'];
 let utilityPromise;
 let loadNodeUpstreamRequest;
@@ -432,6 +440,18 @@ function applySingboxTransport(proxy, transport, { tlsEnabled = Boolean(proxy.tl
     };
     return true;
   }
+  if (transport.type === 'xhttp') {
+    proxy.network = 'xhttp';
+    const opts = {};
+    if (transport.mode) opts.mode = transport.mode;
+    if (transport.host) opts.host = transport.host;
+    if (transport.path) opts.path = transport.path;
+    if (transport.headers && typeof transport.headers === 'object') opts.headers = transport.headers;
+    if (transport.x_padding_bytes !== undefined) opts['x-padding-bytes'] = transport.x_padding_bytes;
+    if (transport.no_grpc_header !== undefined) opts['no-grpc-header'] = transport.no_grpc_header;
+    proxy['xhttp-opts'] = opts;
+    return true;
+  }
   return false;
 }
 
@@ -481,6 +501,7 @@ function singboxJsonToClash(decoded) {
         port,
         uuid: n.uuid,
         ...(n.flow ? { flow: n.flow } : {}),
+        ...(n.encryption && n.encryption !== 'none' ? { encryption: n.encryption } : {}),
         udp: true,
       };
       applySingboxTls(proxy, n.tls);
@@ -1124,7 +1145,188 @@ function isInlineEchConfig(value) {
   return rem !== 3 && (!pad || pad.length === rem);
 }
 
-function convertParsedForClient(decoded, client, parsed, produce, { allowRawIniFallback = true, sourceCount = parsed?.length || 0, skipDirectObjectParse = false, clashNodes = null } = {}) {
+function buildLxXhttpTransport(rawOpts = {}) {
+  const opts = rawOpts && typeof rawOpts === 'object' ? rawOpts : {};
+  const tr = { type: 'xhttp' };
+  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
+  const mode = str(opts.mode);
+  if (mode) tr.mode = mode;
+  const host = str(opts.host);
+  if (host) tr.host = host;
+  const path = str(opts.path);
+  if (path) tr.path = path;
+  if (opts.headers && typeof opts.headers === 'object' && !Array.isArray(opts.headers)) {
+    const cleanHeaders = Object.fromEntries(
+      Object.entries(opts.headers).filter(([, v]) => v !== undefined && v !== null && String(v) !== ''),
+    );
+    if (Object.keys(cleanHeaders).length) tr.headers = cleanHeaders;
+  }
+  const pad = opts.x_padding_bytes ?? opts['x-padding-bytes'] ?? opts.xPaddingBytes;
+  if (pad !== undefined && pad !== null && String(pad).trim() !== '') {
+    tr.x_padding_bytes = String(pad).trim();
+  }
+  const noGrpc = opts.no_grpc_header ?? opts['no-grpc-header'] ?? opts.noGRPCHeader;
+  if (noGrpc === true) tr.no_grpc_header = true;
+  return tr;
+}
+
+const AWG_CLASH_FIELD_MAP = [
+  ['jc', 'jc'],
+  ['jmin', 'jmin'],
+  ['jmax', 'jmax'],
+  ['s1', 's1'],
+  ['s2', 's2'],
+  ['s3', 's3'],
+  ['s4', 's4'],
+  ['h1', 'h1'],
+  ['h2', 'h2'],
+  ['h3', 'h3'],
+  ['h4', 'h4'],
+  ['i1', 'i1'],
+  ['i2', 'i2'],
+  ['i3', 'i3'],
+  ['i4', 'i4'],
+  ['i5', 'i5'],
+  ['id', 'id'],
+  ['ip', 'ip'],
+  ['ib', 'ib'],
+  ['header-protection-key', 'header_protection_key'],
+  ['header_protection_key', 'header_protection_key'],
+  ['content-padding-addition', 'content_padding_addition'],
+  ['content_padding_addition', 'content_padding_addition'],
+  ['rekey-after-time', 'rekey_after_time'],
+  ['rekey_after_time', 'rekey_after_time'],
+  ['rekey-timeout', 'rekey_timeout'],
+  ['rekey_timeout', 'rekey_timeout'],
+  ['reject-after-time', 'reject_after_time'],
+  ['reject_after_time', 'reject_after_time'],
+  ['keepalive-timeout', 'keepalive_timeout'],
+  ['keepalive_timeout', 'keepalive_timeout'],
+  ['max-handshake-attempts', 'max_handshake_attempts'],
+  ['max_handshake_attempts', 'max_handshake_attempts'],
+  ['random-trailers', 'random_trailers'],
+  ['random_trailers', 'random_trailers'],
+  ['disable-cookies', 'disable_cookies'],
+  ['disable_cookies', 'disable_cookies'],
+];
+
+function extractLxAwgFields(item) {
+  const src =
+    item?.['amnezia-wg-option'] && typeof item['amnezia-wg-option'] === 'object'
+      ? item['amnezia-wg-option']
+      : item;
+  if (!src || typeof src !== 'object') return null;
+  const out = {};
+  for (const [srcKey, dstKey] of AWG_CLASH_FIELD_MAP) {
+    const val = src[srcKey];
+    if (val !== undefined && val !== null && val !== '') {
+      out[dstKey] = val;
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function produceSingboxLxNodes(parsed, produce, singboxNodes = null) {
+  const xhttpItems = [];
+  const encryptionByName = new Map();
+  const awgByName = new Map();
+  for (const item of parsed || []) {
+    if (!item || typeof item !== 'object') continue;
+    const net = String(item.network || '').toLowerCase();
+    if ((net === 'xhttp' || net === 'splithttp') && ['vless', 'vmess', 'trojan'].includes(item.type)) {
+      xhttpItems.push(item);
+    }
+    if (
+      item.type === 'vless' &&
+      typeof item.encryption === 'string' &&
+      item.encryption.trim() &&
+      item.encryption.trim().toLowerCase() !== 'none'
+    ) {
+      encryptionByName.set(item.name, item.encryption.trim());
+    }
+    if (item.type === 'wireguard') {
+      const awg = extractLxAwgFields(item);
+      if (awg) awgByName.set(item.name, awg);
+    }
+  }
+
+  let baseNodes = [];
+  if (Array.isArray(singboxNodes) && singboxNodes.length) {
+    baseNodes =
+      encryptionByName.size || awgByName.size || xhttpItems.length
+        ? structuredClone(singboxNodes)
+        : singboxNodes.map((n) => ({ ...n }));
+  } else {
+    const nonXhttp = xhttpItems.length
+      ? (parsed || []).filter((item) => !xhttpItems.includes(item))
+      : parsed;
+    if (nonXhttp?.length) {
+      try {
+        baseNodes = parseNodes(produce(structuredClone(nonXhttp), 'sing-box'), 'singbox-lx');
+      } catch {}
+    }
+  }
+
+  const baseByTag = new Map(baseNodes.map((n) => [n.tag, n]));
+  const extraXhttpNodes = [];
+  if (xhttpItems.length) {
+    const missingXhttp = xhttpItems.filter((item) => !baseByTag.has(item.name));
+    if (missingXhttp.length) {
+      const stripped = missingXhttp.map((item) => {
+        const clone = structuredClone(item);
+        delete clone.network;
+        delete clone['xhttp-opts'];
+        delete clone['splithttp-opts'];
+        delete clone.encryption;
+        return clone;
+      });
+      try {
+        const converted = parseNodes(produce(stripped, 'sing-box'), 'singbox-lx');
+        const optsByName = new Map(
+          missingXhttp.map((item) => [item.name, item['xhttp-opts'] || item['splithttp-opts'] || {}]),
+        );
+        for (const node of converted) {
+          node.transport = buildLxXhttpTransport(optsByName.get(node.tag));
+          extraXhttpNodes.push(node);
+          baseByTag.set(node.tag, node);
+        }
+      } catch {}
+    }
+  }
+
+  // Reorder to preserve original parsed node order when extra XHTTP nodes were recovered
+  let merged = baseNodes;
+  if (extraXhttpNodes.length) {
+    const used = new Set();
+    const ordered = [];
+    for (const item of parsed || []) {
+      const match = item?.name ? baseByTag.get(item.name) : null;
+      if (match && !used.has(match)) {
+        used.add(match);
+        ordered.push(match);
+      }
+    }
+    for (const node of [...baseNodes, ...extraXhttpNodes]) {
+      if (!used.has(node)) {
+        used.add(node);
+        ordered.push(node);
+      }
+    }
+    merged = ordered;
+  }
+
+  for (const node of merged) {
+    if (node.type === 'vless' && !node.encryption && encryptionByName.has(node.tag)) {
+      node.encryption = encryptionByName.get(node.tag);
+    }
+    if (node.type === 'wireguard' && awgByName.has(node.tag)) {
+      Object.assign(node, awgByName.get(node.tag));
+    }
+  }
+  return merged;
+}
+
+function convertParsedForClient(decoded, client, parsed, produce, { allowRawIniFallback = true, sourceCount = parsed?.length || 0, skipDirectObjectParse = false, clashNodes = null, singboxNodes = null } = {}) {
   const hasUri = hasUriLines(decoded);
   if (!skipDirectObjectParse && !hasUri && isObjectConfig(client)) {
     try {
@@ -1136,6 +1338,10 @@ function convertParsedForClient(decoded, client, parsed, produce, { allowRawIniF
     let strippedDynamicEch = 0;
     if (client === 'xray' && Array.isArray(clashNodes) && clashNodes.length) {
       produced = clashNodes;
+    } else if (client === 'singbox-lx') {
+      if (!parsed?.length || parsed.length > 4000) throw Error();
+      produced = produceSingboxLxNodes(parsed, produce, singboxNodes);
+      if (!produced.length) throw Error();
     } else {
       if (!parsed?.length || parsed.length > 4000) throw Error();
       const target = Object.hasOwn(targets, client) ? targets[client] : null;
@@ -1270,7 +1476,7 @@ function parseByInputFormat(trimmed, inputFormat, parse) {
         canUseNdjson,
       );
     } catch {}
-  } else if (inputFormat === "singbox") {
+  } else if (isSingboxClient(inputFormat)) {
     try {
       const converted = singboxJsonToClash(trimmed);
       sourceCount = converted.sourceCount || nativeNodes.length;
@@ -1334,6 +1540,8 @@ export async function parseUpstreamAll(
         sourceCount,
         skipDirectObjectParse: inputFormat !== "auto" && inputFormat !== id,
         clashNodes: id === "xray" && !conversions.clash?.error ? conversions.clash?.nodes : null,
+        singboxNodes:
+          id === "singbox-lx" && !conversions.singbox?.error ? conversions.singbox?.nodes : null,
       });
     } catch (error) {
       conversions[id] = { error: error.message };

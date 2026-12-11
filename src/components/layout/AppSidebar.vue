@@ -3,9 +3,17 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import { useSlidingIndicator } from "@/composables/use-sliding-indicator.js";
-import { CLIENTS, selectedTemplate, templateDisplayName } from "@/shared/model.js";
+import {
+  UI_CLIENTS,
+  isSingboxClient,
+  selectedTemplate,
+  templateDisplayName,
+  uiClientId,
+} from "@/shared/model.js";
+import { preloadAppRoute, preloadModal, resolveUiClientTarget } from "@/utils/preload.js";
 import UiIcon from "@/components/ui/UiIcon.vue";
 import UiSelect from "@/components/ui/UiSelect.vue";
+import UiSegmented from "@/components/ui/UiSegmented.vue";
 import UiDropdown from "@/components/ui/UiDropdown.vue";
 import UiScrollbar from "@/components/ui/UiScrollbar.vue";
 import TemplateMenu from "@/components/subgraft/TemplateMenu.vue";
@@ -28,8 +36,15 @@ const indicator = useSlidingIndicator(
 );
 
 const clientOptions = computed(() =>
-  Object.entries(CLIENTS).map(([id, c]) => [id, c.name]),
+  Object.entries(UI_CLIENTS).map(([id, c]) => [id, c.name]),
 );
+
+const activeUiClient = computed(() => uiClientId(store.state.project.client));
+const isSingbox = computed(() => isSingboxClient(store.state.project.client));
+const singboxVariantOptions = computed(() => [
+  ["singbox", t("原版", "Core")],
+  ["singbox-lx", "LX"],
+]);
 
 const groupCount = computed(() =>
   store.state.project.client === "xray"
@@ -48,6 +63,27 @@ function navCount(id) {
   if (id === "rules") return store.cfg.value.rules.length;
   if (id === "groups") return groupCount.value;
   return null;
+}
+
+function prefetchPage(id) {
+  void preloadAppRoute("config", id, store.state.project.client).catch(() => {});
+}
+
+function prefetchClientIntent(uiId) {
+  const target = resolveUiClientTarget(uiId, store.state.lastSingboxVariant);
+  if (!target || target === store.state.project.client) return;
+  void preloadAppRoute("config", store.state.page, target).catch(() => {});
+  void store.prefetchPreset(target, "simple", { onlyIfUnhydrated: true });
+}
+
+function prefetchAltSingbox() {
+  const alt = store.state.project.client === "singbox-lx" ? "singbox" : "singbox-lx";
+  void preloadAppRoute("config", store.state.page, alt).catch(() => {});
+  void store.prefetchPreset(alt, "simple", { onlyIfUnhydrated: true });
+}
+
+function prefetchTemplateModals() {
+  void preloadModal("save-template").catch(() => {});
 }
 
 function ensureActiveVisible() {
@@ -80,13 +116,25 @@ onMounted(ensureActiveVisible);
       class="flex min-h-0 flex-1 flex-row items-center gap-1 px-2.5 py-2 md:flex-col md:items-stretch md:overflow-y-auto md:overscroll-contain md:px-3 md:pt-4 md:pb-3"
     >
     <!-- Workspace client switcher (desktop) -->
-    <div class="mb-2.5 hidden min-w-0 items-center pb-1 md:flex">
+    <div class="mb-2 hidden min-w-0 flex-col gap-1.5 pb-1 md:flex">
       <UiSelect
-        :model-value="store.state.project.client"
+        :model-value="activeUiClient"
         :options="clientOptions"
         client-picker
         bare
         :aria-label="t('切换客户端', 'Switch client')"
+        @option-intent="prefetchClientIntent($event)"
+        @update:model-value="store.switchUiClient($event)"
+      />
+      <UiSegmented
+        v-if="isSingbox"
+        compact
+        class="w-full [&>button]:flex-1"
+        :model-value="store.state.project.client"
+        :options="singboxVariantOptions"
+        :label="t('sing-box 内核版本', 'sing-box variant')"
+        @pointerenter="prefetchAltSingbox"
+        @focusin="prefetchAltSingbox"
         @update:model-value="store.switchClient($event)"
       />
     </div>
@@ -121,6 +169,9 @@ onMounted(ensureActiveVisible);
               ? 'font-semibold text-accent max-md:bg-accent-soft'
               : 'font-medium text-muted hover:bg-hover/70 hover:text-ink-strong max-md:text-ink',
           ]"
+          @pointerenter="prefetchPage(id)"
+          @focusin="prefetchPage(id)"
+          @pointerdown="prefetchPage(id)"
           @click="store.navigate('config', id)"
         >
           <UiIcon :name="ico" :size="15" />
@@ -153,6 +204,8 @@ onMounted(ensureActiveVisible);
                 ? 'bg-accent-soft font-semibold text-accent'
                 : 'font-medium text-muted hover:bg-hover/70 hover:text-ink-strong',
             ]"
+            @pointerenter="prefetchTemplateModals"
+            @focusin="prefetchTemplateModals"
             @click="toggle"
           >
             <span class="relative min-w-0 flex-1 overflow-hidden">

@@ -3,7 +3,9 @@ import { resolveLocale, tx } from "../../shared/i18n.js";
 import {
   CLIENTS,
   SUBSCRIPTION_MANUAL_ID,
+  applyNodeOrder,
   excludesSubscriptionNodes,
+  isSingboxClient,
   nodeSubscriptionIds,
   uid,
   usesRemoteSubscriptions,
@@ -115,7 +117,7 @@ export function filterManualNodes(nodes, subs = []) {
   });
 }
 
-function replaceManualNodes(subs, clientKey, currentNodes, nextManualNodes) {
+function replaceManualNodes(subs, clientKey, currentNodes, nextManualNodes, nodeOrder) {
   const rawSubs = toRaw(subs) || [];
   const cachedIds = new Set(
     rawSubs
@@ -138,11 +140,16 @@ function replaceManualNodes(subs, clientKey, currentNodes, nextManualNodes) {
     rawSubs,
     clientKey,
     [...tagNodesWithSub(nextManualNodes, SUBSCRIPTION_MANUAL_ID), ...preservedUncached],
-    { keepUncached: true },
+    { keepUncached: true, nodeOrder },
   );
 }
 
-export function mergeSubscriptionNodes(subs, clientKey, existing = [], { keepUncached = false, invalidatedId } = {}) {
+export function mergeSubscriptionNodes(
+  subs,
+  clientKey,
+  existing = [],
+  { keepUncached = false, invalidatedId, nodeOrder } = {},
+) {
   const rawSubs = toRaw(subs) || [];
   const rawExisting = toRaw(existing) || [];
   const validSubIds = new Set(rawSubs.map(({ id }) => id));
@@ -261,7 +268,9 @@ export function mergeSubscriptionNodes(subs, clientKey, existing = [], { keepUnc
       }
     }
   }
-  return result;
+  return clientKey === "xray" && Array.isArray(nodeOrder) && nodeOrder.length
+    ? applyNodeOrder(result, nodeOrder)
+    : result;
 }
 
 export function hydratePublishedSources(sources, client) {
@@ -374,7 +383,10 @@ export function createSubscriptionController({
     }
     for (const client of touchedClients) {
       const config = project.clients[client];
-      config.nodes = mergeSubscriptionNodes(project.subscriptions, client, config.nodes, { keepUncached: true });
+      config.nodes = mergeSubscriptionNodes(project.subscriptions, client, config.nodes, {
+        keepUncached: true,
+        nodeOrder: config.nodeOrder,
+      });
     }
     project.clients[key].nodeWarnings = notices;
     if (updatedAny || touchedClients.size) state.configRevision++;
@@ -661,7 +673,7 @@ export function createSubscriptionController({
       const { default: YAML } = await import("yaml");
       return YAML.stringify({ proxies: cleanNodes });
     }
-    if (["singbox", "xray"].includes(client)) {
+    if (isSingboxClient(client) || client === "xray") {
       return JSON.stringify({ outbounds: cleanNodes }, null, 2);
     }
     return cleanNodes
@@ -674,7 +686,10 @@ export function createSubscriptionController({
     if (!config) return [];
     const entries = inlineNodeEntries(state.project.subscriptions, client, config.nodes, tr("手工节点", "Manual Nodes"));
     const reserved = ["DIRECT", "REJECT", ...(config.groups || []).map(({ name }) => name)];
-    return mergeNodes(client, entries, reserved);
+    const merged = mergeNodes(client, entries, reserved);
+    return client === "xray" && Array.isArray(config.nodeOrder) && config.nodeOrder.length
+      ? applyNodeOrder(merged, config.nodeOrder)
+      : merged;
   }
 
   function nodeFileContent(client = state.project.client, { index } = {}) {
@@ -839,7 +854,11 @@ export function createSubscriptionController({
 
   function rebuildClientNodes(invalidatedId) {
     for (const [client, config] of Object.entries(state.project.clients)) {
-      config.nodes = mergeSubscriptionNodes(state.project.subscriptions, client, config.nodes, { keepUncached: true, invalidatedId });
+      config.nodes = mergeSubscriptionNodes(state.project.subscriptions, client, config.nodes, {
+        keepUncached: true,
+        invalidatedId,
+        nodeOrder: config.nodeOrder,
+      });
     }
   }
 
@@ -863,7 +882,8 @@ export function createSubscriptionController({
         for (const client of Object.keys(CLIENTS)) {
           const config = state.project.clients[client];
           if (!config) continue;
-          config.nodes = replaceManualNodes(state.project.subscriptions, client, config.nodes, []);
+          config.nodes = replaceManualNodes(state.project.subscriptions, client, config.nodes, [], config.nodeOrder);
+          if (!config.nodes.length) delete config.nodeOrder;
           config.nodeWarnings = [];
           state.editedSources.add(client);
         }
@@ -905,6 +925,7 @@ export function createSubscriptionController({
             client,
             config.nodes,
             converted.nodes,
+            config.nodeOrder,
           );
           config.nodeWarnings = converted.warnings || [];
           state.manualNodesTextByClient[client] = text;
@@ -923,7 +944,9 @@ export function createSubscriptionController({
               client,
               config.nodes,
               [],
+              config.nodeOrder,
             );
+            if (!config.nodes.length) delete config.nodeOrder;
             delete state.manualNodesTextByClient[client];
             delete state.manualNodesWarningsByClient[client];
             state.manualNodesErrorsByClient[client] =
@@ -1004,7 +1027,9 @@ export function createSubscriptionController({
           resolvedClient,
           targetConfig.nodes,
           [],
+          targetConfig.nodeOrder,
         );
+        if (!targetConfig.nodes.length) delete targetConfig.nodeOrder;
         targetConfig.nodeWarnings = [];
         clearClientManualText(resolvedClient);
       } else {
@@ -1022,8 +1047,9 @@ export function createSubscriptionController({
           state.project.subscriptions,
           resolvedClient,
           targetConfig.nodes,
-          { keepUncached: true },
+          { keepUncached: true, nodeOrder: targetConfig.nodeOrder },
         );
+        if (!targetConfig.nodes.length) delete targetConfig.nodeOrder;
       }
       state.editedSources.add(resolvedClient);
       if (shouldClose) closeModal();
@@ -1064,6 +1090,7 @@ export function createSubscriptionController({
         resolvedClient,
         currentTarget.nodes,
         d.nodes,
+        currentTarget.nodeOrder,
       );
       currentTarget.nodeWarnings = d.warnings || [];
       clearClientManualText(resolvedClient);
@@ -1085,7 +1112,7 @@ export function createSubscriptionController({
         state.project.subscriptions,
         resolvedClient,
         currentTarget.nodes,
-        { keepUncached: true },
+        { keepUncached: true, nodeOrder: currentTarget.nodeOrder },
       );
     }
     state.editedSources.add(resolvedClient);
@@ -1119,7 +1146,7 @@ export function createSubscriptionController({
           state.project.subscriptions,
           clientKey,
           state.project.clients[clientKey].nodes,
-          { keepUncached: true },
+          { keepUncached: true, nodeOrder: state.project.clients[clientKey].nodeOrder },
         );
       }
     }

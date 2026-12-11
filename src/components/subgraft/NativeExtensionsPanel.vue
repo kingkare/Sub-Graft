@@ -1,18 +1,18 @@
 <script setup>
-import { computed, defineAsyncComponent } from "vue";
+import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
 import { CLIENTS, isEntryEnabled } from "@/shared/model.js";
 import { fragmentDisplayName } from "@/utils/format-label.js";
+import { getCodeEditorComponent } from "@/utils/preload.js";
 import UiEntryCard from "@/components/ui/UiEntryCard.vue";
 import UiEntryList from "@/components/ui/UiEntryList.vue";
 import UiSwitch from "@/components/ui/UiSwitch.vue";
 import UiButton from "@/components/ui/UiButton.vue";
 import UiIcon from "@/components/ui/UiIcon.vue";
 import UiField from "@/components/ui/UiField.vue";
-const CodeEditor = defineAsyncComponent(() =>
-  import("@/components/subgraft/CodeEditor.vue"),
-);
+
+const CodeEditor = getCodeEditorComponent();
 
 const props = defineProps({
   sectionKey: { type: String, required: true },

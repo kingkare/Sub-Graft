@@ -1,3 +1,5 @@
+import { getLoadedCompletion, loadEditorCompletion } from "./editor-completion-loader.js";
+
 const indentUnit = "  ";
 const brackets = { "{": "}", "[": "]", "(": ")" };
 export const EDITOR_PAIRS = { ...brackets, '"': '"' };
@@ -5,26 +7,7 @@ export const EDITOR_PAIRS = { ...brackets, '"': '"' };
 export const lineStartAt = (text, position) =>
   position ? text.lastIndexOf("\n", position - 1) + 1 : 0;
 
-let completionModulePromise;
-let completionFn = null;
-
-export function loadEditorCompletion() {
-  if (completionFn) return Promise.resolve(completionFn);
-  completionModulePromise ??= import("./editor-completion.js")
-    .then((mod) => {
-      completionFn = mod.editorCompletion;
-      return completionFn;
-    })
-    .catch((err) => {
-      completionModulePromise = undefined;
-      throw err;
-    });
-  return completionModulePromise;
-}
-
-export function getLoadedCompletion() {
-  return completionFn;
-}
+export { getLoadedCompletion, loadEditorCompletion };
 
 function isInsideQuotes(str, format) {
   let quote = "";

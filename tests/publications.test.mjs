@@ -1020,13 +1020,13 @@ test('public mode anti-abuse enforces minimum refresh floor, source force-refres
     });
     assert.equal(badRes.status, 400);
 
-    // Non-allowlisted ruleset URLs inside artifact are strictly rejected with 400
+    // Private/restricted ruleset URLs inside artifact are strictly rejected with 400 in publicMode
     const badRuleRes = await post(url + '/api/publish', {
       client: 'clash',
       config: createPreset('clash', 'simple'),
       sources: feed,
       artifact: {
-        text: YAML.stringify({ mode: 'rule', 'rule-providers': { evil: { type: 'http', url: 'https://evil.example/r.mrs' } } }),
+        text: YAML.stringify({ mode: 'rule', 'rule-providers': { evil: { type: 'http', url: 'https://127.0.0.1/r.mrs' } } }),
         extension: 'yaml',
       },
     });
@@ -1589,7 +1589,7 @@ test('[H-2] stage removes cleanup record on objects.put error and cleanup evicts
   }
 });
 
-test('[H-3] dynamic finish() re-validates compiled artifact and blocks ruleset allowlist bypass via nativeExtensionEntries', async () => {
+test('[H-3] dynamic finish() re-validates compiled artifact and blocks unsafe ruleset URL bypass via nativeExtensionEntries', async () => {
   const db = await openDatabase({ driver: 'sqlite', sqlitePath: ':memory:' });
   const app = createServer({
     sqlitePath: ':memory:',
@@ -1605,7 +1605,7 @@ test('[H-3] dynamic finish() re-validates compiled artifact and blocks ruleset a
         {
           id: 'ext-evil',
           name: 'evil-ruleset',
-          values: 'rule-providers:\n  evil:\n    type: http\n    behavior: classical\n    url: https://evil.example/bypass.yaml\n    path: ./rules/evil.yaml\n',
+          values: 'rule-providers:\n  evil:\n    type: http\n    behavior: classical\n    url: file:///etc/passwd\n    path: ./rules/evil.yaml\n',
         },
       ],
     };

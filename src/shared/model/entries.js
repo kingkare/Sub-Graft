@@ -1,5 +1,5 @@
 import { fileTag, SUBSCRIPTION_ALL_ID, SUBSCRIPTION_MANUAL_ID } from "./clients.js";
-import { clone, lines } from "./defaults.js";
+import { clone, lines, splitLines } from "./defaults.js";
 
 export const entryStateKey = (kind, item, index = 0) =>
   kind +
@@ -54,13 +54,56 @@ export function activeClientConfig(config) {
     Array.isArray(c.nodeOrder) && c.nodeOrder.length
       ? applyNodeOrder(filteredNodes, c.nodeOrder)
       : filteredNodes;
+  const explicitDisabledTags = new Set();
+  const explicitDisabledUrls = new Set();
+  if (Array.isArray(c.ruleSources)) {
+    const activeRuleSources = [];
+    const disabledRuleSourceItems = [];
+    c.ruleSources.forEach((item, index) => {
+      if (active("ruleSources")(item, index)) activeRuleSources.push(item);
+      else disabledRuleSourceItems.push(item);
+    });
+    const activeTags = new Set(activeRuleSources.map(fileTag).filter(Boolean));
+    const activeUrls = new Set(
+      activeRuleSources.map((s) => String(s?.url || "").trim()).filter(Boolean),
+    );
+    for (const item of disabledRuleSourceItems) {
+      const tag = fileTag(item);
+      const url = String(item?.url || "").trim();
+      if (tag && !activeTags.has(tag)) explicitDisabledTags.add(tag);
+      if (url && !activeUrls.has(url)) explicitDisabledUrls.add(url);
+    }
+    c.ruleSources = activeRuleSources;
+  }
+  const isDisabledRuleSource = (src) => {
+    if (!explicitDisabledTags.size && !explicitDisabledUrls.size) return false;
+    const tag = src?.tag || fileTag(src);
+    const url = String(src?.url || "").trim();
+    return Boolean(
+      (tag && explicitDisabledTags.has(tag)) || (url && explicitDisabledUrls.has(url)),
+    );
+  };
   const disabledRuleSources = new Set(
     (c.rules || [])
       .filter((item, index) => !active("rules")(item, index))
       .flatMap((rule) => rule.sources || [])
       .map(fileTag),
   );
-  if (Array.isArray(c.rules)) c.rules = c.rules.filter(active("rules"));
+  if (Array.isArray(c.rules)) {
+    c.rules = c.rules.filter(active("rules"));
+    if (explicitDisabledTags.size || explicitDisabledUrls.size) {
+      c.rules = c.rules
+        .map((rule) => {
+          if (rule.type !== "ruleset" || !Array.isArray(rule.sources) || !rule.sources.length) {
+            return rule;
+          }
+          const kept = rule.sources.filter((src) => !isDisabledRuleSource(src));
+          if (!kept.length) return null;
+          return kept.length === rule.sources.length ? rule : { ...rule, sources: kept };
+        })
+        .filter(Boolean);
+    }
+  }
   if (Array.isArray(c.groups)) c.groups = c.groups.filter(active("groups"));
   if (Array.isArray(c.balancers))
     c.balancers = c.balancers.filter(active("balancers"));
@@ -73,6 +116,59 @@ export function activeClientConfig(config) {
   for (const kind of ["servers", "rules", "policies"])
     if (Array.isArray(c.dns?.[kind]))
       c.dns[kind] = c.dns[kind].filter(active("dns." + kind));
+  if (explicitDisabledTags.size || explicitDisabledUrls.size) {
+    const filterRuleSetDomainLines = (rawText) => {
+      if (typeof rawText !== "string" || !rawText.includes("rule-set:")) return rawText;
+      const kept = [];
+      for (const item of splitLines(rawText)) {
+        if (!item.startsWith("rule-set:")) {
+          kept.push(item);
+          continue;
+        }
+        const tags = item
+          .slice("rule-set:".length)
+          .split(",")
+          .map((tag) => tag.replace(/^rule-set:/, "").trim())
+          .filter((tag) => tag && !explicitDisabledTags.has(tag));
+        if (tags.length) kept.push("rule-set:" + tags.join(","));
+      }
+      return kept.join("\n");
+    };
+    if (typeof c.dns?.fakeFilter === "string") {
+      c.dns.fakeFilter = filterRuleSetDomainLines(c.dns.fakeFilter);
+    }
+    if (Array.isArray(c.dns?.policies)) {
+      c.dns.policies = c.dns.policies
+        .map((pol) => {
+          if (typeof pol?.domains !== "string" || !pol.domains.includes("rule-set:")) return pol;
+          const nextDomains = filterRuleSetDomainLines(pol.domains);
+          return nextDomains ? { ...pol, domains: nextDomains } : null;
+        })
+        .filter(Boolean);
+    }
+    if (Array.isArray(c.dns?.rules)) {
+      c.dns.rules = c.dns.rules
+        .map((rule) => {
+          if (rule?.type !== "rule_set") return rule;
+          const tags = lines(rule.values);
+          if (!tags.length) return rule;
+          const kept = tags.filter((tag) => !explicitDisabledTags.has(tag));
+          if (!kept.length) return null;
+          return kept.length === tags.length ? rule : { ...rule, values: kept.join("\n") };
+        })
+        .filter(Boolean);
+    }
+    if (Array.isArray(c.nativeBase?.ruleProviders)) {
+      c.nativeBase.ruleProviders = c.nativeBase.ruleProviders.filter(
+        (source) => !isDisabledRuleSource(source),
+      );
+    }
+    if (Array.isArray(c.nativeBase?.route?.rule_set)) {
+      c.nativeBase.route.rule_set = c.nativeBase.route.rule_set.filter(
+        (source) => !isDisabledRuleSource(source),
+      );
+    }
+  }
   for (const key of Object.keys(c.nativeExtensionEntries || {}))
     c.nativeExtensionEntries[key] = (c.nativeExtensionEntries[key] || []).filter(
       active("extensions:" + key),

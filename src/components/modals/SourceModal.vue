@@ -7,6 +7,7 @@ import UiButton from "@/components/ui/UiButton.vue";
 
 const props = defineProps({
   sourceId: String,
+  insertAt: Number,
 });
 
 const store = useSubGraft();
@@ -45,6 +46,7 @@ function submit() {
     store.saveSource(sourceIndex.value, {
       name: name.value,
       url: nextUrl,
+      insertAt: props.insertAt,
     });
     store.state.editorDirty = false;
     if (nextUrl && nextUrl !== prevUrl) {

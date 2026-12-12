@@ -51,6 +51,7 @@ export function createSubGraftStore() {
   // Late-bound controller references break mutual dependencies cleanly
   let preview;
   let repository;
+  let mutations;
   let persistence;
   let templates;
   let subscriptions;
@@ -155,9 +156,11 @@ export function createSubGraftStore() {
     toast,
     openModal: navigation.openModal,
     closeModal: navigation.closeModal,
+    addRuleSourcesFromPicker: (files) => mutations.addRuleSourcesFromPicker(files),
+    ensureRuleSourcesInclude: (files) => mutations.ensureRuleSourcesInclude(files),
   });
 
-  const mutations = createConfigMutations({
+  mutations = createConfigMutations({
     state,
     cfg,
     locale,

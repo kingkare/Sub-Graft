@@ -190,7 +190,7 @@ async function importRuleFragment() {
           @click="store.openRulePicker(null)"
         >
           <UiIcon name="plus" :size="14" />
-          <span>{{ t('添加', 'Add') }}</span>
+          <span>{{ t('从仓库添加', 'From Repo') }}</span>
         </UiButton>
       </template>
     </UiTabs>
@@ -266,6 +266,7 @@ async function importRuleFragment() {
             section-key="rules"
             :title="t('分流规则', 'Routing Rules')"
             :filter-fn="isLocal"
+            sort-zone="extensions-local:rules"
           />
         </section>
       </div>

@@ -1,4 +1,4 @@
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { entryStateKey } from "../shared/model.js";
 import { withAddRow } from "../utils/format-label.js";
 
@@ -17,7 +17,6 @@ export function useTextEntryList({
   clearPending,
   resetSource,
   onReset,
-  getInputId,
 }) {
   const draftValues = ref({});
   const savedRowIds = ref([]);
@@ -143,36 +142,17 @@ export function useTextEntryList({
     withAddRow(rows.value, addPos.value, (row) => row.key),
   );
 
-  async function focusRowInput(rowId) {
-    if (!getInputId || typeof document === "undefined") return;
-    await nextTick();
-    let el = document.getElementById(getInputId(rowId));
-    if (!el) {
-      await nextTick();
-      el = document.getElementById(getInputId(rowId));
-    }
-    if (el) {
-      el.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-      el.focus?.({ preventScroll: true });
-    }
-  }
-
   function addPending() {
-    const resolvedKind = kindRef.value;
     if (pendingIndex.value !== null) {
       const existingId = pendingRowId.value || allocRowId();
       pendingRowId.value = existingId;
-      store.setExpanded(store.entryKey(resolvedKind, existingId), true);
-      void focusRowInput(existingId);
       return;
     }
     const pos = addPos.value;
     const rowId = allocRowId();
     pendingRowId.value = rowId;
     setPending(pos);
-    store.setExpanded(store.entryKey(resolvedKind, rowId), true);
     store.checkpoint();
-    void focusRowInput(rowId);
   }
 
   function commitRow(row, rawText) {

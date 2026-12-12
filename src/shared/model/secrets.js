@@ -182,11 +182,25 @@ function stripClientSecrets(rawClient) {
       }
     }
   }
+  if (Array.isArray(c.ruleSources)) {
+    for (const src of c.ruleSources) {
+      if (!src || typeof src !== "object") continue;
+      if (typeof src.url === "string" && hasSensitiveText(src.url)) src.url = "";
+      if (typeof src.imgUrl === "string" && hasSensitiveText(src.imgUrl)) src.imgUrl = "";
+    }
+  }
   if (Array.isArray(c.rules)) {
     for (const rule of c.rules) {
       if (!rule || typeof rule !== "object") continue;
       if (rule.nativeRule && typeof rule.nativeRule === "object") {
         stripSensitiveObject(rule.nativeRule);
+      }
+      if (Array.isArray(rule.sources)) {
+        for (const src of rule.sources) {
+          if (!src || typeof src !== "object") continue;
+          if (typeof src.url === "string" && hasSensitiveText(src.url)) src.url = "";
+          if (typeof src.imgUrl === "string" && hasSensitiveText(src.imgUrl)) src.imgUrl = "";
+        }
       }
       if (
         (rule.type === "custom" || rule.type === "user") &&

@@ -3713,10 +3713,10 @@ test("Xray nodes support add, inline edit, drag reorder, toggle, delete, subscri
   store.cfg.value.nodes = subNodes.map((n) => ({ ...n }));
   store.checkpoint();
 
-  // 1. Add a manual Xray node at position 0 -> auto-expands and compiles as first PROXY outbound
+  // 1. Add a manual Xray node at position 0 -> collapsed by default and compiles as first PROXY outbound
   const added = store.addXrayNode(0);
   const addedKey = store.nodeUiKey(added);
-  assert.equal(store.isExpanded(store.entryKey("nodes", addedKey)), true);
+  assert.equal(store.isExpanded(store.entryKey("nodes", addedKey)), false);
   assert.deepEqual(store.cfg.value.nodes.map((n) => n.tag), ["proxy", "Sub-HK", "Sub-JP"]);
 
   // 2. Drag reorder: move Sub-JP (idx 2) to index 0 -> becomes default PROXY in preview!
@@ -3810,4 +3810,122 @@ test("singbox-lx variant switching remembers lastSingboxVariant, stays isolated 
   // Mutating singbox-lx after copy does not mutate vanilla singbox
   store.state.project.clients["singbox-lx"].general.logLevel = "warn";
   assert.equal(store.state.project.clients.singbox.general.logLevel, "debug");
+});
+
+test("all add actions create collapsed entries by default; online rulesets, custom URLs, and MITM remote/local zones support add/toggle/reorder/delete", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+
+  // 1. Verify every add action across clients leaves newly added entry collapsed
+  store.state.project.clients.clash = createPreset("clash", "simple");
+  store.markClientHydrated("clash");
+  store.switchClient("clash");
+  const rule = store.addRuleAt(0, "domain_suffix", "example.com");
+  assert.equal(store.isExpanded(store.entryKey("rules", rule.id)), false);
+  const group = store.addGroup(0);
+  assert.equal(store.isExpanded(store.entryKey("groups", group.id)), false);
+  const listener = store.addInboundItem("listeners", "mixed", 0);
+  assert.equal(store.isExpanded(store.entryKey("listeners", listener.id)), false);
+  store.addDnsPolicy(0);
+  assert.equal(store.isExpanded(store.entryKey("dns.policies", store.cfg.value.dns.policies[0].id)), false);
+  const ext = store.addNativeExtension("rules", "rules: []", "ext");
+  assert.equal(store.isExpanded(store.entryKey("extensions:rules", ext.id)), false);
+  const rs = store.addRuleSource(0, { url: "https://custom.example/my.list", tag: "My-Custom" });
+  assert.equal(store.isExpanded(store.entryKey("ruleSources", rs.id)), false);
+
+  store.state.project.clients.singbox = createPreset("singbox", "simple");
+  store.markClientHydrated("singbox");
+  store.switchClient("singbox");
+  store.addDnsServer(0);
+  assert.equal(store.isExpanded(store.entryKey("dns.servers", store.cfg.value.dns.servers[0].id)), false);
+  store.addDnsRule(0);
+  assert.equal(store.isExpanded(store.entryKey("dns.rules", store.cfg.value.dns.rules[0].id)), false);
+  const inb = store.addInboundItem("inbounds", "socks", 0);
+  assert.equal(store.isExpanded(store.entryKey("inbounds", inb.id)), false);
+
+  store.state.project.clients.xray = createPreset("xray", "routing");
+  store.markClientHydrated("xray");
+  store.switchClient("xray");
+  store.addBalancer(0);
+  assert.equal(store.isExpanded(store.entryKey("balancers", store.cfg.value.balancers[0].id)), false);
+
+  // 2. Clash ruleSources: add custom URL via picker, rename tag, reorder, toggle, delete
+  store.switchClient("clash");
+  store.openRulePicker(null);
+  store.addCustomRuleSourceToSelection("https://custom.example/extra.yaml?v=1", "Extra-YAML");
+  assert.throws(
+    () => store.addCustomRuleSourceToSelection("https://custom.example/wrong.srs"),
+    /不适用于/,
+  );
+  store.confirmRuleSources();
+  assert.ok(store.cfg.value.ruleSources.some((s) => s.tag === "Extra-YAML"));
+
+  // Reorder ruleSources
+  const beforeTags = store.cfg.value.ruleSources.map((s) => s.tag);
+  store.reorderZone("ruleSources", beforeTags.length - 1, 0);
+  assert.equal(store.cfg.value.ruleSources[0].tag, beforeTags.at(-1));
+
+  // Rename tag propagates to DNS fakeFilter and rules
+  const targetRs = store.cfg.value.ruleSources.find((s) => s.tag === "My-Custom");
+  store.cfg.value.dns.fakeFilter = "rule-set:My-Custom";
+  store.updateRuleSource(targetRs.id, { tag: "My-Renamed" });
+  assert.equal(store.cfg.value.dns.fakeFilter, "rule-set:My-Renamed");
+  store.toggleRuleSource(targetRs.id, false);
+  assert.equal(store.cfg.value.ruleSources.find((s) => s.id === targetRs.id).enabled, false);
+  store.deleteRuleSource(targetRs.id);
+  assert.ok(!store.cfg.value.ruleSources.some((s) => s.id === targetRs.id));
+  assert.equal(store.cfg.value.dns.fakeFilter, "");
+
+  // 3. Loon online-rules & filtered MITM remote/local drag-sort
+  store.state.project.clients.loon = createPreset("loon", "simple");
+  store.markClientHydrated("loon");
+  store.switchClient("loon");
+  const r1 = store.addOnlineRule(0, { url: "https://custom.example/one.list", tag: "One" });
+  const r2 = store.addOnlineRule(1, { url: "https://custom.example/two.list", tag: "Two" });
+  assert.equal(store.isExpanded(store.entryKey("online-rules", `${r1.id}:0`)), false);
+  assert.equal(store.cfg.value.rules.filter((r) => r.type === "ruleset")[0].id, r1.id);
+  store.reorderZone("online-rules", 1, 0);
+  assert.equal(store.cfg.value.rules.filter((r) => r.type === "ruleset")[0].id, r2.id);
+  store.deleteOnlineRuleSource(r2.id, 0, 0);
+  assert.ok(!store.cfg.value.rules.some((r) => r.id === r2.id));
+
+  // MITM filtered local & remote insertion + interleaved reordering keeps opposite category untouched in place
+  store.cfg.value.nativeExtensionEntries.mitm = [];
+  const locA = store.addFilteredNativeExtension("mitm", false, 0, "[Rewrite]\n^https://a/ - reject", "LocA");
+  const rem1 = store.addFilteredNativeExtension("mitm", true, 0, "[Plugin]\nhttps://custom.example/p1.plugin, tag=P1, enabled=true", "P1");
+  const locB = store.addFilteredNativeExtension("mitm", false, 1, "[Rewrite]\n^https://b/ - reject", "LocB");
+  const rem2 = store.addFilteredNativeExtension("mitm", true, 1, "[Plugin]\nhttps://custom.example/p2.plugin, tag=P2, enabled=true", "P2");
+  assert.equal(store.isExpanded(store.entryKey("extensions:mitm", rem1.id)), false);
+  assert.deepEqual(
+    store.cfg.value.nativeExtensionEntries.mitm.map((x) => x.name),
+    ["LocA", "LocB", "P1", "P2"],
+  );
+  // Interleave local & remote and verify filtered zones permute only their own slots
+  store.cfg.value.nativeExtensionEntries.mitm = [locA, rem1, locB, rem2];
+  store.reorderZone("mitm.remote", 1, 0);
+  assert.deepEqual(
+    store.cfg.value.nativeExtensionEntries.mitm.map((x) => x.name),
+    ["LocA", "P2", "LocB", "P1"],
+  );
+  store.reorderZone("mitm.local", 1, 0);
+  assert.deepEqual(
+    store.cfg.value.nativeExtensionEntries.mitm.map((x) => x.name),
+    ["LocB", "P2", "LocA", "P1"],
+  );
+  // Deleting filtered entry shifts addPos accurately
+  store.setAddPosition("mitm.remote", 2);
+  store.deleteNativeExtension("mitm", rem2.id, { filteredZone: "mitm.remote", filteredIndex: 0 });
+  assert.equal(store.addPosition("mitm.remote", 1), 1);
+
+  // 4. saveSource supports insertAt for UiAddRow in RemoteSubscriptionsPanel
+  store.state.project.subscriptions = [
+    { id: "s-1", name: "First", url: "https://sub.example/1" },
+    { id: "s-2", name: "Second", url: "https://sub.example/2" },
+  ];
+  store.saveSource(-1, { name: "Inserted", url: "https://sub.example/mid", insertAt: 1 });
+  assert.deepEqual(
+    store.state.project.subscriptions.map((s) => s.name),
+    ["First", "Inserted", "Second"],
+  );
+  assert.ok(locA && locB);
 });

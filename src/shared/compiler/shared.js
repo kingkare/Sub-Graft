@@ -1,9 +1,9 @@
 import YAML from "yaml";
 import { getLocale, tx } from "../i18n.js";
+import { isRestrictedHost } from "../ip-policy.js";
 import {
   CLIENTS,
   FORBIDDEN_KEYS,
-  REPOS,
   SUBSCRIPTION_ALL_ID,
   SUBSCRIPTION_MANUAL_ID,
   fileTag,
@@ -832,9 +832,22 @@ export function applySingboxDialerFields(
 
 export function sources(c) {
   const map = new Map();
-  for (const r of (c.rules || []).filter((x) => x.enabled !== false && x.type === "ruleset"))
-    for (const f of r.sources || []) map.set(fileTag(f), f);
-  return [...map].map(([tag, f]) => ({ tag, ...f }));
+  if (Array.isArray(c?.ruleSources)) {
+    for (const f of c.ruleSources) {
+      if (!f || typeof f !== "object") continue;
+      const tag = fileTag(f);
+      if (!tag) continue;
+      map.set(tag, { ...f, tag });
+    }
+  }
+  for (const r of (c?.rules || []).filter((x) => x.enabled !== false && x.type === "ruleset")) {
+    for (const f of r.sources || []) {
+      const tag = fileTag(f);
+      const existing = map.get(tag);
+      map.set(tag, existing ? { ...f, ...existing, tag } : { ...f, tag });
+    }
+  }
+  return [...map.values()];
 }
 
 export function customRules(rule, client, locale = getLocale()) {
@@ -908,93 +921,86 @@ export function customRules(rule, client, locale = getLocale()) {
   }
 }
 
-const ALLOWED_RAW_GITHUB_PATHS = [
-  "/privacy-protection-tools/anti-ad.github.io/master/docs/mihomo.mrs",
-  "/privacy-protection-tools/anti-ad.github.io/master/docs/anti-ad-sing-box.srs",
-  "/DustinWin/ruleset_geodata/mihomo-ruleset/fakeip-filter.mrs",
-  "/DustinWin/ruleset_geodata/sing-box-ruleset/fakeip-filter.srs",
-];
-const ALLOWED_RAW_GITHUB_PREFIXES = [
-  "/Repcz/Tool/X/",
-  "/ddgksf2013/Filter/master/",
-  "/ddgksf2013/Filter/refs/heads/master/",
-  "/fmz200/wool_scripts/main/",
-];
-const ALLOWED_JSDELIVR_PREFIXES = [
-  "/gh/Repcz/Tool@X/",
-  "/gh/fmz200/wool_scripts@main/",
-];
-
-export function validateRuleSourceUrl(url, locale = getLocale()) {
+export function validateRuleSourceUrl(url, locale = getLocale(), policy = {}) {
+  const raw = String(url ?? "").trim();
+  if (!raw || /[\x00-\x1f\x7f\r\n]/.test(raw)) {
+    throw Error(tx("规则集地址无效", "Invalid ruleset URL", locale));
+  }
   let u;
   try {
-    u = new URL(url);
+    u = new URL(raw);
   } catch {
     throw Error(tx("规则集地址无效", "Invalid ruleset URL", locale));
   }
-  if (u.protocol !== "https:" || u.username || u.password || u.port) {
-    throw Error(tx("规则集地址须为 HTTPS", "Ruleset URL must use HTTPS", locale));
-  }
-  if (u.search || u.hash) {
+  if (u.username || u.password) {
     throw Error(
       tx(
-        "规则集地址不支持查询参数或片段",
-        "Ruleset URL does not support query parameters or fragments",
+        "规则集地址不能包含用户名或密码",
+        "Ruleset URL cannot contain a username or password",
         locale,
       ),
     );
   }
-  let decodedPath;
-  try {
-    decodedPath = decodeURIComponent(u.pathname);
-  } catch {
-    throw Error(tx("规则集地址无效", "Invalid ruleset URL", locale));
-  }
-  if (
-    decodedPath.split("/").some((part) => part === ".." || part === ".") ||
-    decodedPath.includes("\\")
-  ) {
-    throw Error(
-      tx(
-        "规则集不属于已配置仓库",
-        "Ruleset does not belong to a configured repository",
-        locale,
-      ),
-    );
-  }
-  if (u.hostname === "testingcf.jsdelivr.net") {
-    if (!ALLOWED_JSDELIVR_PREFIXES.some((prefix) => u.pathname.startsWith(prefix))) {
+  if (policy?.publicMode) {
+    if (u.protocol !== "https:") {
       throw Error(
         tx(
-          "规则集不属于已配置仓库",
-          "Ruleset does not belong to a configured repository",
+          "规则集地址在公共模式下须使用 HTTPS",
+          "Ruleset URL must use HTTPS in public mode",
           locale,
         ),
       );
     }
-    return u.toString();
-  }
-  if (u.hostname !== "raw.githubusercontent.com") {
+    if (u.port && u.port !== "443") {
+      throw Error(
+        tx(
+          "规则集地址在公共模式下仅允许默认 HTTPS 端口 443",
+          "Ruleset URL only allows default HTTPS port 443 in public mode",
+          locale,
+        ),
+      );
+    }
+    if (isRestrictedHost(u.hostname)) {
+      throw Error(
+        tx(
+          "规则集地址指向受限或内网地址",
+          "Ruleset URL points to a restricted or private address",
+          locale,
+        ),
+      );
+    }
+  } else if (!["http:", "https:"].includes(u.protocol)) {
     throw Error(
       tx(
-        "仅允许已配置 GitHub 仓库中的原始规则地址",
-        "Only raw ruleset URLs from configured GitHub repositories are allowed",
+        "规则集地址须使用 HTTP 或 HTTPS",
+        "Ruleset URL must use HTTP or HTTPS",
         locale,
       ),
     );
   }
-  const ok =
-    ALLOWED_RAW_GITHUB_PATHS.includes(u.pathname) ||
-    ALLOWED_RAW_GITHUB_PREFIXES.some((prefix) => u.pathname.startsWith(prefix)) ||
-    REPOS.some((r) => u.pathname.startsWith("/" + r.owner + "/" + r.repo + "/" + r.branch + "/" + r.prefix));
-  if (!ok)
+  const afterScheme = raw.slice(u.protocol.length + 2);
+  const rawAuthEnd = afterScheme.search(/[/?#\\]/);
+  const rawPathAndRest = rawAuthEnd >= 0 ? afterScheme.slice(rawAuthEnd) : "";
+  const rawPathOnly = rawPathAndRest.split(/[?#]/, 1)[0];
+  let decodedRawPath;
+  let decodedPath;
+  try {
+    decodedRawPath = decodeURIComponent(rawPathOnly);
+    decodedPath = decodeURIComponent(u.pathname);
+  } catch {
+    throw Error(tx("规则集地址无效", "Invalid ruleset URL", locale));
+  }
+  const hasBadSegments = (p) =>
+    p.includes("\\") || p.split("/").some((part) => part === ".." || part === ".");
+  if (hasBadSegments(decodedRawPath) || hasBadSegments(decodedPath)) {
     throw Error(
       tx(
-        "规则集不属于已配置仓库",
-        "Ruleset does not belong to a configured repository",
+        "规则集地址不能包含非法路径片段",
+        "Ruleset URL cannot contain invalid path segments",
         locale,
       ),
     );
+  }
   return u.toString();
 }
 

@@ -222,7 +222,7 @@ function clearOverriddenComments(comments, client, section) {
 export function compile(
   rawInput,
   client,
-  { mode = "template", remoteSubscriptions = [], locale = getLocale() } = {},
+  { mode = "template", remoteSubscriptions = [], locale = getLocale(), policy = {} } = {},
 ) {
   if (!Object.hasOwn(CLIENTS, client)) throw Error(tx("未知客户端", "Unknown client", locale));
   const rawConfig = rawInput;
@@ -284,6 +284,7 @@ export function compile(
   const report = validate(c, client, mode, {
     remoteSubscriptions: activeRemote,
     locale,
+    policy,
   });
   if (report.errors.length)
     return { ...report, text: "", extension: CLIENTS[client].ext };

@@ -8,8 +8,7 @@ import {
   uid,
   withoutRemoteNodes,
 } from "../model.js";
-import { configSectionKeys } from "../section-meta.js";
-import { isRemoteFragment } from "../../utils/remote.js";
+import { configSectionKeys, isRemoteFragment } from "../section-meta.js";
 import {
   groupIncludedSubscriptions,
   groupSources,

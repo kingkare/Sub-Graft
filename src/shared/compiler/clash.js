@@ -393,6 +393,29 @@ function buildClashRuleItems(r, locale = getLocale()) {
   return out;
 }
 
+function buildClashRuleProvider(f) {
+  const ext = String(f.ext || "").trim().toLowerCase();
+  const format =
+    f.format ||
+    (ext === "mrs"
+      ? "mrs"
+      : ["yaml", "yml"].includes(ext)
+        ? "yaml"
+        : "text");
+  const defaultExt = ext || (format === "mrs" ? "mrs" : format === "yaml" ? "yaml" : "list");
+  const cachePath = String(f.cachePath || "").trim() || ("./rules/" + f.tag + "." + defaultExt);
+  const interval = parseDurationSeconds(f.interval) ?? 86400;
+  return {
+    type: "http",
+    behavior: f.behavior || inferBehavior(f.path || ""),
+    url: f.url,
+    path: cachePath,
+    format,
+    interval,
+    ...(f.proxy ? { proxy: f.proxy } : {}),
+  };
+}
+
 function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getLocale()) {
   const d = c.dns,
     i = c.inbound,
@@ -424,34 +447,34 @@ function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getL
       }
     }
   }
-  const ruleSources = new Map(
-    (c.nativeBase?.ruleProviders || [])
-      .filter(
-        (source) =>
-          dnsProviderTags.has(source.tag) || customRuleProviderTags.has(source.tag),
-      )
-      .map((source) => [source.tag, source]),
-  );
-  for (const source of sources(c)) ruleSources.set(source.tag, source);
+  const ruleSources = new Map();
+  if (Array.isArray(c.ruleSources)) {
+    for (const source of c.ruleSources) {
+      if (!source || typeof source !== "object") continue;
+      const tag = source.tag || fileTag(source);
+      if (tag) ruleSources.set(tag, { ...source, tag });
+    }
+    for (const source of c.nativeBase?.ruleProviders || []) {
+      if (
+        (dnsProviderTags.has(source.tag) || customRuleProviderTags.has(source.tag)) &&
+        !ruleSources.has(source.tag)
+      ) {
+        ruleSources.set(source.tag, source);
+      }
+    }
+    for (const source of sources(c)) {
+      if (!ruleSources.has(source.tag)) ruleSources.set(source.tag, source);
+    }
+  } else {
+    for (const source of c.nativeBase?.ruleProviders || []) {
+      if (dnsProviderTags.has(source.tag) || customRuleProviderTags.has(source.tag)) {
+        ruleSources.set(source.tag, source);
+      }
+    }
+    for (const source of sources(c)) ruleSources.set(source.tag, source);
+  }
   const providers = Object.fromEntries(
-    [...ruleSources.values()].map((f) => [
-      f.tag,
-      {
-        type: "http",
-        behavior: f.behavior || inferBehavior(f.path),
-        url: f.url,
-        path: "./rules/" + f.tag + "." + f.ext,
-        format:
-          f.format ||
-          (String(f.ext || "").toLowerCase() === "mrs"
-            ? "mrs"
-            : ["yaml", "yml"].includes(String(f.ext || "").toLowerCase())
-              ? "yaml"
-              : "text"),
-        interval: f.interval ?? 86400,
-        ...(f.proxy ? { proxy: f.proxy } : {}),
-      },
-    ]),
+    [...ruleSources.values()].map((f) => [f.tag, buildClashRuleProvider(f)]),
   );
   const logLevel = c.logLevel === "warn" ? "warning" : c.logLevel;
   const out = {
@@ -818,6 +841,20 @@ function collectClashDisabledComments(
     }
   }
 
+  // Disabled rule-providers
+  if (Array.isArray(raw.ruleSources)) {
+    for (const [idx, src] of raw.ruleSources.entries()) {
+      if (isEntryEnabled(raw, "ruleSources", src, idx)) continue;
+      if (!String(src?.url || "").trim()) continue;
+      const tag = src.tag || fileTag(src);
+      const block = YAML.stringify(
+        { [tag]: buildClashRuleProvider({ ...src, tag }) },
+        { lineWidth: 0 },
+      ).trimEnd();
+      addMapComment(comments, "rule-providers", block);
+    }
+  }
+
   // Disabled DNS policies (nameserver-policy)
   const orphanPolicies = [];
   for (const [idx, pol] of (raw.dns?.policies || []).entries()) {
@@ -863,9 +900,34 @@ export function clashConfig(
   const out = buildClashBase(c, remoteSubscriptions, mode, locale),
     rules = [];
   if (rawConfig && comments) {
+    const activeRuleById = new Map(
+      (c.rules || []).filter((r) => r?.id).map((r) => [r.id, r]),
+    );
     for (const [idx, r] of (rawConfig.rules || []).entries()) {
-      if (isEntryEnabled(rawConfig, "rules", r, idx)) {
-        rules.push(...buildClashRuleItems(r, locale));
+      const enabled = isEntryEnabled(rawConfig, "rules", r, idx);
+      const activeRule = r?.id ? activeRuleById.get(r.id) : enabled ? r : null;
+      if (enabled && activeRule) {
+        if (
+          r.type === "ruleset" &&
+          Array.isArray(r.sources) &&
+          (activeRule.sources || []).length < r.sources.length
+        ) {
+          const activeSet = new Set(
+            (activeRule.sources || []).map((f) => fileTag(f) + "|" + String(f.url || "")),
+          );
+          for (const f of r.sources) {
+            const lineItem =
+              "RULE-SET," + fileTag(f) + "," + r.policy + (r.noResolve ? ",no-resolve" : "");
+            if (activeSet.has(fileTag(f) + "|" + String(f.url || ""))) {
+              rules.push(lineItem);
+            } else {
+              const block = YAML.stringify([lineItem], { lineWidth: 0 }).trimEnd();
+              addArrayComment(comments, "rules", rules.length, block);
+            }
+          }
+        } else {
+          rules.push(...buildClashRuleItems(activeRule, locale));
+        }
       } else {
         let disabledLines;
         try {

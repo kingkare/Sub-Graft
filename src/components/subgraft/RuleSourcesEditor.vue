@@ -2,7 +2,8 @@
 import { computed } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
-import { CLIENTS, compatible, configuredRuleSources, fileTag } from "@/shared/model.js";
+import { CLIENTS, buildRuleSourceFromUrl, compatible, configuredRuleSources, fileTag } from "@/shared/model.js";
+import { validateRuleSourceUrl } from "@/shared/compiler.js";
 import UiButton from "@/components/ui/UiButton.vue";
 import UiIcon from "@/components/ui/UiIcon.vue";
 import UiTagListEditor from "@/components/ui/UiTagListEditor.vue";
@@ -11,7 +12,7 @@ const props = defineProps({
   rule: { type: Object, required: true },
 });
 const store = useSubGraft();
-const { t, isEn } = useI18n();
+const { t, isEn, locale } = useI18n();
 const client = computed(() => store.state.project.client);
 const canRename = computed(() => CLIENTS[client.value].ruleSetNames);
 const files = computed(() => props.rule.sources);
@@ -76,15 +77,33 @@ function parseText(value) {
     const match = current?.findIndex((file) =>
       canRename.value ? (file.tag || "") === tag : true,
     ) ?? -1;
-    const file = match >= 0
+    let file = match >= 0
       ? current.splice(match, 1)[0]
       : current?.shift() || originals[count] || configured.value.get(url);
     if (!file) {
-      throw Error(
-        isEn.value
-          ? `URL on line ${index + 1} is not in the added rulesets.`
-          : `第 ${index + 1} 行的地址不在已添加的规则集中。`,
+      let normalizedUrl;
+      try {
+        normalizedUrl = validateRuleSourceUrl(url, locale.value);
+      } catch (err) {
+        throw Error(
+          isEn.value
+            ? `Line ${index + 1}: ${err.message}`
+            : `第 ${index + 1} 行：${err.message}`,
+        );
+      }
+      const built = buildRuleSourceFromUrl(
+        normalizedUrl,
+        client.value,
+        canRename.value && tag ? { tag, name: tag } : {},
       );
+      if (!compatible(built, client.value)) {
+        throw Error(
+          isEn.value
+            ? `Line ${index + 1}: ${built.path || built.name} is not compatible with ${CLIENTS[client.value].name}.`
+            : `第 ${index + 1} 行：${built.path || built.name} 不适用于 ${CLIENTS[client.value].name}。`,
+        );
+      }
+      file = built;
     }
     if (!canRename.value && tag) {
       throw Error(
@@ -114,6 +133,7 @@ function parseText(value) {
 function editFiles(next) {
   if (next.length === files.value.length && next.every((file, index) => file === files.value[index])) return;
   props.rule.sources = next;
+  store.ensureRuleSourcesInclude(next);
   store.saveTyping(`rule-sources:${props.rule.id}`, { markCustom: true });
 }
 
@@ -130,7 +150,7 @@ function removeFile(index) {
     :sort-zone="`rule-sources:${rule.id}`"
     :empty-label="t('尚未选择规则集。', 'No rulesets selected yet.')"
     :text="text"
-    :text-hint="canRename ? t('每行一个已添加的规则集地址，地址后可用空格分隔可选标签。', 'One added ruleset URL per line, followed by a space and optional tag.') : t('每行一个已添加的规则集地址。', 'One added ruleset URL per line.')"
+    :text-hint="canRename ? t('每行一个规则集地址（支持自定义 URL），地址后可用空格分隔可选标签。', 'One ruleset URL per line (custom URLs supported), followed by a space and optional tag.') : t('每行一个规则集地址（支持自定义 URL）。', 'One ruleset URL per line (custom URLs supported).')"
     :parse-text="parseText"
     @text-open="rememberTextFiles"
     @edit="editFiles"

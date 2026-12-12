@@ -95,33 +95,49 @@ test('HTTPS reverse-proxy same-host Origin is allowed while cross-origin and cro
   }finally{await close(app);}
 });
 
-test('rule source allowlist cannot be bypassed on server publish via iosNative, encoded traversal, query strings, or malformed URLs',async()=>{
+test('server publish allows custom ruleset URLs while blocking traversal, credentials, non-HTTP(S), malformed URLs, and publicMode private/HTTP URLs',async()=>{
   const app=createServer({sqlitePath:':memory:'}),url=await listen(app);
+  const pubApp=createServer({sqlitePath:':memory:',publicMode:true,publicUrl:'https://subgraft.example',policy:{publicMode:true},key:Buffer.alloc(32,7).toString('base64')}),pubUrl=await listen(pubApp);
   try{
-    const cases=[
-      ['quantumultx',{tag:'bypass',name:'bypass',path:'bypass.list',ext:'list',iosNative:true,url:'https://ddgksf2013.top/rule.list'},/仅允许已配置 GitHub 仓库/],
-      ['quantumultx',{tag:'bypass2',name:'bypass2',path:'bypass2.list',ext:'list',iosNative:true,url:'https://raw.githubusercontent.com/attacker/repo/main/evil.list'},/不属于已配置仓库/],
-      ['loon',{tag:'bypass3',name:'bypass3',path:'bypass3.list',ext:'list',iosNative:true,url:'https://ddgksf2013.top/rule.list'},/仅允许已配置 GitHub 仓库/],
-      ['quantumultx',{tag:'trav',name:'trav',path:'trav.list',ext:'list',url:'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/%2e%2e/%2e%2e/attacker/repo/main/evil.list'},/不属于已配置仓库/],
-      ['quantumultx',{tag:'trav2',name:'trav2',path:'trav2.list',ext:'list',url:'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/..%2f..%2fattacker/repo/main/evil.list'},/不属于已配置仓库/],
-      ['quantumultx',{tag:'query',name:'query',path:'query.list',ext:'list',url:'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google.list?bust=1'},/不支持查询参数/],
-      ['quantumultx',{tag:'badurl',name:'badurl',path:'badurl.list',ext:'list',url:'not-a-valid-url'},/地址无效/],
-      ['singbox',{tag:'sb_outside',name:'sb_outside',path:'outside.srs',ext:'srs',url:'https://example.com/outside.srs'},/仅允许已配置 GitHub 仓库/],
-    ];
-    for(const [client,src,pattern] of cases){
+    for(const [client,src,extra] of [
+      ['clash',{tag:'custom_clash',name:'custom_clash',path:'rules.yaml',ext:'yaml',url:'https://custom.example/rules.yaml?v=2'},{}],
+      ['quantumultx',{tag:'custom_qx',name:'custom_qx',path:'rule.list',ext:'list',url:'https://ddgksf2013.top/rule.list?v=1'},{}],
+      ['loon',{tag:'custom_loon',name:'custom_loon',path:'rule.list',ext:'list',url:'https://custom.example/rules/my.list'},{}],
+      ['singbox',{tag:'custom_sb',name:'custom_sb',path:'outside.srs',ext:'srs',url:'https://example.com/outside.srs'},{sources:[{id:'s1',name:'Sub',url:'https://nodes.example/sub'}]}],
+    ]){
       const config=createPreset(client,'simple');
-      config.rules.push({...newRule(),type:'ruleset',name:'outside',policy:config.final,sources:[src]});
+      config.rules.push({...newRule(),type:'ruleset',name:'custom',policy:config.final,sources:[src]});
+      const response=await post(url+'/api/publish',{client,config,...extra});
+      assert.equal(response.status,201,src.tag);
+    }
+    const badCases=[
+      ['quantumultx',{tag:'trav',name:'trav',path:'trav.list',ext:'list',iosNative:true,url:'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/%2e%2e/%2e%2e/attacker/repo/main/evil.list'},/非法路径片段/],
+      ['quantumultx',{tag:'trav2',name:'trav2',path:'trav2.list',ext:'list',url:'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/..%2f..%2fattacker/repo/main/evil.list'},/非法路径片段/],
+      ['loon',{tag:'creds',name:'creds',path:'creds.list',ext:'list',url:'https://user:pass@custom.example/rule.list'},/用户名或密码/],
+      ['quantumultx',{tag:'ftp',name:'ftp',path:'ftp.list',ext:'list',url:'ftp://custom.example/rule.list'},/HTTP 或 HTTPS/],
+      ['quantumultx',{tag:'badurl',name:'badurl',path:'badurl.list',ext:'list',url:'not-a-valid-url'},/地址无效/],
+    ];
+    for(const [client,src,pattern] of badCases){
+      const config=createPreset(client,'simple');
+      config.rules.push({...newRule(),type:'ruleset',name:'bad',policy:config.final,sources:[src]});
       const response=await post(url+'/api/publish',{client,config});
       const data=await response.json();
       assert.equal(response.status,400,src.tag);
       assert.match(data.error,pattern,src.tag);
     }
-    const inlineClash=createPreset('clash','simple');
-    inlineClash.inlineNodes=true;
-    inlineClash.rules.push({...newRule(),type:'ruleset',name:'outside',policy:inlineClash.final,sources:[{tag:'s',name:'s',path:'s.mrs',ext:'mrs',iosNative:true,url:'https://ddgksf2013.top/rule.mrs'}]});
-    const inlineResp=await post(url+'/api/publish',{client:'clash',config:inlineClash});
-    assert.equal(inlineResp.status,400);
-  }finally{await close(app);}
+    for(const [client,src,pattern] of [
+      ['clash',{tag:'pub_http',name:'pub_http',path:'r.yaml',ext:'yaml',url:'http://custom.example/r.yaml'},/HTTPS/],
+      ['clash',{tag:'pub_port',name:'pub_port',path:'r.yaml',ext:'yaml',url:'https://custom.example:8443/r.yaml'},/443/],
+      ['singbox',{tag:'pub_priv',name:'pub_priv',path:'r.srs',ext:'srs',url:'https://127.0.0.1/r.srs'},/受限或内网/],
+    ]){
+      const config=createPreset(client,'simple');
+      config.rules.push({...newRule(),type:'ruleset',name:'pubbad',policy:config.final,sources:[src]});
+      const response=await post(pubUrl+'/api/publish',{client,config});
+      const data=await response.json();
+      assert.equal(response.status,400,src.tag);
+      assert.match(data.error,pattern,src.tag);
+    }
+  }finally{await close(app);await close(pubApp);}
 });
 
 test('repository browser normalizes trailing slashes and rejects unsafe folder paths',async()=>{

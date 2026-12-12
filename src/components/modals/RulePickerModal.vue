@@ -2,7 +2,7 @@
 import { computed, markRaw, ref, watch } from "vue";
 import { useSubGraft } from "@/stores";
 import { useI18n } from "@/composables/use-i18n.js";
-import { REPOS, compatible, configuredRuleSources } from "@/shared/model.js";
+import { CLIENTS, REPOS, compatible, configuredRuleSources } from "@/shared/model.js";
 import UiModal from "@/components/ui/UiModal.vue";
 import UiSelect from "@/components/ui/UiSelect.vue";
 import UiButton from "@/components/ui/UiButton.vue";
@@ -10,6 +10,9 @@ import UiButton from "@/components/ui/UiButton.vue";
 const store = useSubGraft();
 const { t } = useI18n();
 const pickingRule = Boolean(store.state.activeRuleId);
+const canRename = computed(() => Boolean(CLIENTS[store.state.project.client]?.ruleSetNames));
+const customUrl = ref("");
+const customTag = ref("");
 const selectedUrls = ref(new Set(store.state.selectedFiles));
 watch(() => new Set(store.state.selectedFiles), (urls) => {
   if (store.state.modal.open) selectedUrls.value = urls;
@@ -49,10 +52,43 @@ const githubUrl = computed(() => {
 
 const configuredFiles = computed(() => {
   const client = store.state.project.client;
-  return configuredRuleSources(store.cfg.value)
-    .filter((file) => /^https?:\/\//i.test(file.url))
-    .map((file) => ({ file, isCompatible: compatible(file, client) }));
+  const byUrl = new Map();
+  for (const file of [
+    ...configuredRuleSources(store.cfg.value),
+    ...store.state.selectionFiles.values(),
+  ]) {
+    if (file?.url && /^https?:\/\//i.test(file.url) && !byUrl.has(file.url)) {
+      byUrl.set(file.url, file);
+    }
+  }
+  return [...byUrl.values()].map((file) => ({
+    file,
+    isCompatible: compatible(file, client),
+  }));
 });
+
+const customSelectedFiles = computed(() => {
+  if (pickingRule) return [];
+  const repoUrls = new Set(store.state.repoFiles.map((f) => f.url));
+  const out = [];
+  for (const url of selectedUrls.value) {
+    if (repoUrls.has(url)) continue;
+    const file = store.state.selectionFiles.get(url);
+    if (file) out.push(file);
+  }
+  return out;
+});
+
+function addCustomUrl() {
+  try {
+    store.addCustomRuleSourceToSelection(customUrl.value, customTag.value);
+    customUrl.value = "";
+    customTag.value = "";
+    store.toast(t("已加入待选列表", "Added to selection"));
+  } catch (err) {
+    store.toast(err.message);
+  }
+}
 
 const filteredFiles = computed(() => {
   const q = store.state.repoSearch.toLowerCase();
@@ -127,6 +163,52 @@ function confirm() {
     :title="pickingRule ? t('选择规则集', 'Select Rulesets') : t('在线规则仓库', 'Online Ruleset Repositories')"
     @close="store.closeModal()"
   >
+    <!-- Custom URL quick add (available in both modes) -->
+    <section class="rounded-lg border border-line bg-canvas/60 p-3">
+      <div class="mb-2 flex items-center justify-between gap-2">
+        <h3 class="text-xs font-semibold text-ink-strong">
+          {{ t("添加自定义远程地址", "Add Custom Remote URL") }}
+        </h3>
+        <span class="text-2xs text-muted">
+          {{ t("支持任意 HTTP/HTTPS 规则集链接", "Supports any HTTP/HTTPS ruleset URL") }}
+        </span>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          id="rule-picker-custom-url"
+          name="rule-picker-custom-url"
+          v-model="customUrl"
+          data-no-enter-submit
+          type="url"
+          autocomplete="off"
+          placeholder="https://example.com/rules.list"
+          :aria-label="t('自定义规则集 URL', 'Custom ruleset URL')"
+          class="subgraft-input min-h-8 min-w-48 flex-1 text-xs"
+          @keydown.enter.prevent="addCustomUrl"
+        />
+        <input
+          v-if="canRename"
+          id="rule-picker-custom-tag"
+          name="rule-picker-custom-tag"
+          v-model="customTag"
+          data-no-enter-submit
+          type="text"
+          :placeholder="t('可选标签', 'Optional tag')"
+          :aria-label="t('自定义规则集标签', 'Custom ruleset tag')"
+          class="subgraft-input min-h-8 w-36 text-xs"
+          @keydown.enter.prevent="addCustomUrl"
+        />
+        <UiButton
+          variant="soft-primary"
+          size="sm"
+          :disabled="!customUrl.trim()"
+          @click="addCustomUrl"
+        >
+          {{ t("加入待选", "Add URL") }}
+        </UiButton>
+      </div>
+    </section>
+
     <section v-if="pickingRule" class="rounded-lg border border-line bg-surface">
       <div class="flex min-h-10 items-center justify-between border-b border-line-subtle px-3 py-2">
         <h3 class="text-xs font-semibold text-ink-strong">{{ t("已添加的规则集", "Configured Rulesets") }}</h3>
@@ -226,8 +308,42 @@ function confirm() {
       </div>
 
       <p class="rounded-md bg-canvas px-3 py-1.5 text-xs text-muted">
-        {{ t("选择多个文件后，创建一条包含多个规则集的规则。", "Select multiple files to create a single rule referencing all selected rulesets.") }}
+        {{ t("勾选仓库文件或上方添加自定义 URL，确认后将加入「在线规则集」列表。", "Select repository files or add custom URLs above to add them to Online Rulesets.") }}
       </p>
+
+      <section
+        v-if="customSelectedFiles.length"
+        class="rounded-lg border border-line bg-surface"
+      >
+        <div class="flex min-h-9 items-center justify-between border-b border-line-subtle px-3 py-1.5">
+          <h4 class="text-xs font-semibold text-ink-strong">
+            {{ t("已添加的自定义地址", "Custom URLs Selected") }}
+          </h4>
+          <span class="subgraft-badge">{{ customSelectedFiles.length }}</span>
+        </div>
+        <div class="divide-y divide-line-subtle">
+          <div
+            v-for="f in customSelectedFiles"
+            :key="f.url"
+            class="flex min-h-9 items-center gap-2.5 px-3 text-xs/5 hover:bg-hover/35"
+          >
+            <label class="flex min-h-9 min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+              <input
+                type="checkbox"
+                :checked="selectedUrls.has(f.url)"
+                :aria-label="f.tag || f.name || f.url"
+                class="size-3.5 shrink-0 accent-accent"
+                @change="toggleFile(f)"
+              />
+              <span class="min-w-0 flex-1 truncate" :title="f.url">
+                <span class="font-medium text-ink-strong">{{ f.tag || f.name }}</span>
+                <span class="ml-1.5 text-muted">{{ f.url }}</span>
+              </span>
+              <span v-if="f.ext" class="subgraft-ext-tag">{{ f.ext }}</span>
+            </label>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- Results -->
@@ -334,7 +450,7 @@ function confirm() {
       </span>
       <UiButton @click="store.closeModal()">{{ t("取消", "Cancel") }}</UiButton>
       <UiButton variant="primary" @click="confirm">
-        {{ pickingRule ? t("确认选择", "Confirm Selection") : t("添加到规则", "Add to Rules") }}
+        {{ pickingRule ? t("确认选择", "Confirm Selection") : t("添加到在线规则集", "Add to Online Rulesets") }}
       </UiButton>
     </template>
   </UiModal>

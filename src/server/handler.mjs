@@ -58,23 +58,26 @@ function subscriptionSources(data) {
   return Array.isArray(data.sources) ? data.sources : [];
 }
 
-async function compileRequest(data, locale = requestLocale.getStore() || DEFAULT_LOCALE) {
+async function compileRequest(data, locale = requestLocale.getStore() || DEFAULT_LOCALE, policy = {}) {
   if (!Object.hasOwn(CLIENTS, data.client)) throw Error('未知客户端');
   if (!data.config || typeof data.config !== 'object' || Array.isArray(data.config)) throw Error('缺少客户端配置');
   const active = activeClientConfig(data.config);
-  for (const file of sources(active)) validateRuleSourceUrl(file.url, locale);
+  for (const file of sources(active)) validateRuleSourceUrl(file.url, locale, policy);
   if (data.structuralOnly) {
-    return validate(active, data.client, 'template', { locale });
+    return validate(active, data.client, 'template', { locale, policy });
   }
   const mode = data.mode === 'full' ? 'full' : 'template';
   const remoteSubscriptions = mode === 'full' && usesRemoteSubscriptions(data.client, data.config)
     ? subscriptionSources(data)
     : [];
-  return compile(data.config, data.client, { mode, remoteSubscriptions, locale });
+  return compile(data.config, data.client, { mode, remoteSubscriptions, locale, policy });
 }
 
 export function createHandler(options) {
-  const publications = createPublications(options, (data) => compileRequest(data, requestLocale.getStore() || DEFAULT_LOCALE));
+  const publications = createPublications(
+    options,
+    (data) => compileRequest(data, requestLocale.getStore() || DEFAULT_LOCALE, options.policy),
+  );
   const handler = async (req, res) => {
     const locale = parseAcceptLanguage(req.headers?.['accept-language']);
     const sendJson = (status, value, extraHeaders) =>

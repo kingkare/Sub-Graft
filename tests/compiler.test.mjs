@@ -1286,11 +1286,26 @@ test('validateEditor, compileSection, and validateRuleSourceUrl run locally with
   assert.throws(() => validateEditor({ client: '__proto__', scope: 'preview', text: '{}' }), /未知客户端/);
   assert.throws(() => compileSection({}, 'constructor', 'dns'), /未知客户端/);
 
+  // Custom URLs (with query params, non-REPOS domains, and local HTTP) are allowed locally
+  for (const okUrl of [
+    'https://example.com/outside.list',
+    'https://ddgksf2013.top/rule.list',
+    'https://cdn.example.com/rules/ad?format=list&v=2',
+    'http://192.168.1.2:8080/local-rules.list',
+  ]) {
+    assert.equal(validateRuleSourceUrl(okUrl), okUrl);
+  }
+  assert.equal(
+    validateRuleSourceUrl('https://custom.example/rules.list?v=1', undefined, { publicMode: true }),
+    'https://custom.example/rules.list?v=1',
+  );
+
   const badUrls = [
-    ['https://example.com/outside.list', /仅允许已配置 GitHub 仓库/],
-    ['https://ddgksf2013.top/rule.list', /仅允许已配置 GitHub 仓库/],
-    ['https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/%2e%2e/%2e%2e/attacker/repo/main/evil.list', /不属于已配置仓库/],
-    ['https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google.list?bust=1', /不支持查询参数/],
+    ['ftp://example.com/outside.list', /HTTP 或 HTTPS/],
+    ['javascript:alert(1)', /HTTP 或 HTTPS/],
+    ['https://user:pass@example.com/rule.list', /用户名或密码/],
+    ['https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/%2e%2e/%2e%2e/attacker/repo/main/evil.list', /非法路径片段/],
+    ['https://example.com/foo\\bar.list', /非法路径片段/],
     ['not-a-valid-url', /地址无效/],
   ];
   for (const [badUrl, pattern] of badUrls) {
@@ -1300,6 +1315,16 @@ test('validateEditor, compileSection, and validateRuleSourceUrl run locally with
     const compiled = compile(cfg, 'quantumultx', { mode: 'template' });
     assert.ok(compiled.errors.some((msg) => pattern.test(msg)), badUrl);
     assert.ok(compiled.errorDetails.every((detail) => detail.section === 'rules'), badUrl);
+  }
+
+  // publicMode strictly enforces HTTPS, default port 443, and public hosts
+  for (const [pubBadUrl, pattern] of [
+    ['http://custom.example/rules.list', /HTTPS/],
+    ['https://custom.example:8443/rules.list', /443/],
+    ['https://127.0.0.1/rules.list', /受限或内网/],
+    ['https://localhost/rules.list', /受限或内网/],
+  ]) {
+    assert.throws(() => validateRuleSourceUrl(pubBadUrl, undefined, { publicMode: true }), pattern);
   }
 });
 
@@ -1368,16 +1393,46 @@ test("formatNodeFile switches between remote subscription config and inline node
   assert.equal(JSON.parse(sbInline.text).outbounds[0].tag, "SB-1");
 });
 
-test("validatePublishedArtifact enforces strict syntax, client keys, sing-box 1.15 invariants, and ruleset allowlist", () => {
+test("validatePublishedArtifact enforces strict syntax, client keys, sing-box 1.15 invariants, and ruleset URL security policy", () => {
   assert.throws(() => validatePublishedArtifact("clash", "<html>phishing</html>"), /YAML 对象/);
   assert.throws(() => validatePublishedArtifact("singbox", "// comment\n{\"outbounds\":[]}"), /严格 JSON/);
   assert.throws(() => validatePublishedArtifact("loon", "<html>phishing</html>"), /\[section\]/);
+  // Custom HTTPS ruleset URLs are allowed across all clients
+  assert.ok(
+    validatePublishedArtifact("clash", YAML.stringify({
+      mode: "rule",
+      "rule-providers": { custom: { type: "http", url: "https://custom.example/rules.mrs" } },
+    })).text,
+  );
+  assert.ok(
+    validatePublishedArtifact("singbox", JSON.stringify({
+      route: { rule_set: [{ tag: "custom", type: "remote", url: "https://custom.example/x.srs" }] },
+    })).text,
+  );
+  assert.ok(
+    validatePublishedArtifact("loon", "[Remote Rule]\nhttps://custom.example/x.list, policy=DIRECT, tag=X, enabled=true\n").text,
+  );
+  assert.ok(
+    validatePublishedArtifact("quantumultx", "[filter_remote]\nhttps://custom.example/x.list, tag=X, force-policy=direct, enabled=true\n").text,
+  );
+  assert.ok(
+    validatePublishedArtifact("shadowrocket", "[Rule]\nRULE-SET,https://custom.example/x.list,DIRECT\n").text,
+  );
+
+  // Non-HTTP(S), traversal, credentials, and publicMode private/HTTP ruleset URLs remain strictly rejected
   assert.throws(
     () => validatePublishedArtifact("clash", YAML.stringify({
       mode: "rule",
-      "rule-providers": { evil: { type: "http", url: "https://evil.example/rules.mrs" } },
+      "rule-providers": { evil: { type: "http", url: "ftp://evil.example/rules.mrs" } },
     })),
-    /仅允许已配置 GitHub 仓库/,
+    /HTTP 或 HTTPS/,
+  );
+  assert.throws(
+    () => validatePublishedArtifact("clash", YAML.stringify({
+      mode: "rule",
+      "rule-providers": { evil: { type: "http", url: "https://127.0.0.1/rules.mrs" } },
+    }), { publicMode: true }),
+    /受限或内网/,
   );
   assert.throws(
     () => validatePublishedArtifact("clash", YAML.stringify({
@@ -1401,21 +1456,21 @@ test("validatePublishedArtifact enforces strict syntax, client keys, sing-box 1.
   );
   assert.throws(
     () => validatePublishedArtifact("singbox", JSON.stringify({
-      route: { rule_set: [{ tag: "evil", type: "remote", url: "https://evil.example/x.srs" }] },
+      route: { rule_set: [{ tag: "evil", type: "remote", url: "https://evil.example/a/%2e%2e/x.srs" }] },
     })),
-    /仅允许已配置 GitHub 仓库/,
+    /非法路径片段/,
   );
   assert.throws(
-    () => validatePublishedArtifact("loon", "[Remote Rule]\nhttps://evil.example/x.list, policy=DIRECT, tag=X, enabled=true\n"),
-    /仅允许已配置 GitHub 仓库/,
+    () => validatePublishedArtifact("loon", "[Remote Rule]\nhttp://evil.example/x.list, policy=DIRECT, tag=X, enabled=true\n", { publicMode: true }),
+    /HTTPS/,
   );
   assert.throws(
-    () => validatePublishedArtifact("quantumultx", "[filter_remote]\nhttps://evil.example/x.list, tag=X, force-policy=direct, enabled=true\n"),
-    /仅允许已配置 GitHub 仓库/,
+    () => validatePublishedArtifact("quantumultx", "[filter_remote]\nhttps://user:pass@evil.example/x.list, tag=X, force-policy=direct, enabled=true\n"),
+    /用户名或密码/,
   );
   assert.throws(
-    () => validatePublishedArtifact("shadowrocket", "[Rule]\nRULE-SET,https://evil.example/x.list,DIRECT\n"),
-    /仅允许已配置 GitHub 仓库/,
+    () => validatePublishedArtifact("shadowrocket", "[Rule]\nRULE-SET,https://127.0.0.1/x.list,DIRECT\n", { publicMode: true }),
+    /受限或内网/,
   );
   const valid = validatePublishedArtifact("clash", "mode: rule\nproxies: []");
   assert.equal(valid.extension, "yaml");
@@ -2044,8 +2099,15 @@ test("security & privacy hardening: secrets, validatePublishedArtifact, INI/Clas
   );
 
   assert.throws(
-    () => validatePublishedArtifact("shadowrocket", "[Remote Rule]\nhttps://evil.example/a.list, DIRECT\n"),
-    /GitHub|仓库/,
+    () => validatePublishedArtifact("shadowrocket", "[Remote Rule]\nftp://evil.example/a.list, DIRECT\n"),
+    /HTTP/,
+  );
+  assert.throws(
+    () => validatePublishedArtifact("shadowrocket", "[Remote Rule]\nhttps://127.0.0.1/a.list, DIRECT\n", { publicMode: true }),
+    /受限或内网/,
+  );
+  assert.ok(
+    validatePublishedArtifact("shadowrocket", "[Remote Rule]\nhttps://custom.example/a.list, DIRECT\n", { publicMode: true }).text,
   );
   assert.throws(
     () => validatePublishedArtifact("shadowrocket", "[Remote Proxy]\nsub = ftp://evil.example/sub\n"),
@@ -3382,4 +3444,169 @@ test('sing-box-lx strips sensitive AWG/MASQUE/TrustTunnel/rewrite keys and valid
   assert.ok(migrated.clients['singbox-lx']);
   assert.ok(migrated.clients['singbox-lx'].lx);
   assert.equal(migrated.preferences.defaultClient, 'singbox');
+});
+
+test('ruleSources canonical ordering, disabling comments, custom extensionless URLs, Shadowrocket source toggle, and secret redaction', async () => {
+  const { parseMitmRemoteEntry, formatMitmRemoteEntry, extractIniFragmentMeta } = await import('../src/utils/mitm-entry.js');
+
+  // 1. Clash ruleSources: custom extensionless URL + order + disable cascades to rules & DNS comments
+  const clash = createPreset('clash', 'simple');
+  clash.ruleSources = [
+    {
+      id: 'rs-custom',
+      tag: 'Custom-API',
+      name: 'Custom-API',
+      path: 'api/rules',
+      ext: '',
+      url: 'https://rules.example.com/api/rules?type=domain',
+      behavior: 'domain',
+      format: 'text',
+      interval: 3600,
+    },
+    {
+      id: 'rs-off',
+      tag: 'Disabled-Set',
+      name: 'Disabled-Set',
+      path: 'disabled.yaml',
+      ext: 'yaml',
+      url: 'https://rules.example.com/disabled.yaml',
+      behavior: 'classical',
+      enabled: false,
+    },
+  ];
+  clash.rules.unshift(
+    {
+      ...newRule(),
+      id: 'r-custom',
+      type: 'ruleset',
+      name: 'Custom-API',
+      policy: 'DIRECT',
+      sources: [{ tag: 'Custom-API', name: 'Custom-API', path: 'api/rules', ext: '', url: 'https://rules.example.com/api/rules?type=domain' }],
+    },
+    {
+      ...newRule(),
+      id: 'r-disabled',
+      type: 'ruleset',
+      name: 'Disabled-Set',
+      policy: 'DIRECT',
+      sources: [{ tag: 'Disabled-Set', name: 'Disabled-Set', path: 'disabled.yaml', ext: 'yaml', url: 'https://rules.example.com/disabled.yaml' }],
+    },
+  );
+  clash.dns.fakeFilter = 'rule-set:Disabled-Set\n+.lan';
+  const clashRes = compile(clash, 'clash', { mode: 'template' });
+  assert.deepEqual(clashRes.errors, []);
+  const providerKeys = Object.keys(clashRes.config['rule-providers']);
+  assert.equal(providerKeys[0], 'Custom-API');
+  assert.equal(clashRes.config['rule-providers']['Custom-API'].path, './rules/Custom-API.list');
+  assert.equal(clashRes.config['rule-providers']['Custom-API'].interval, 3600);
+  assert.equal(clashRes.config['rule-providers']['Disabled-Set'], undefined);
+  assert.match(clashRes.text, /# Disabled-Set:/);
+  assert.match(clashRes.text, /# - RULE-SET,Disabled-Set,DIRECT/);
+  assert.ok(!clashRes.config.dns['fake-ip-filter'].includes('rule-set:Disabled-Set'));
+
+  // 2. sing-box ruleSources: custom URL, order, per-source updateInterval/downloadDetour, disable comments
+  const sb = createPreset('singbox', 'simple');
+  sb.ruleSources = [
+    {
+      id: 'sb-1',
+      tag: 'Custom-SB',
+      name: 'Custom-SB',
+      path: 'custom',
+      ext: '',
+      url: 'https://rules.example.com/singbox/custom?v=1',
+      format: 'binary',
+      updateInterval: '12h',
+      downloadDetour: '🟢 DIRECT',
+    },
+    {
+      id: 'sb-2',
+      tag: 'Off-SB',
+      name: 'Off-SB',
+      path: 'off.srs',
+      ext: 'srs',
+      url: 'https://rules.example.com/off.srs',
+      enabled: false,
+    },
+  ];
+  sb.dns.rules.unshift({
+    id: 'dns-rs-off',
+    type: 'rule_set',
+    values: 'Off-SB',
+    server: sb.dns.final,
+    action: '',
+  });
+  const sbRes = compile(sb, 'singbox', { mode: 'template' });
+  assert.deepEqual(sbRes.errors, []);
+  assert.equal(sbRes.config.route.rule_set[0].tag, 'Custom-SB');
+  assert.equal(sbRes.config.route.rule_set[0].update_interval, '12h');
+  assert.equal(sbRes.config.route.rule_set[0].http_client.detour, '🟢 DIRECT');
+  assert.ok(!sbRes.config.route.rule_set.some((rs) => rs.tag === 'Off-SB'));
+  assert.match(sbRes.text, /\/\/.*"tag": "Off-SB"/);
+
+  // 3. Shadowrocket multi-source rule source.enabled=false comments out only disabled source
+  const sr = createPreset('shadowrocket', 'simple');
+  sr.rules.unshift({
+    ...newRule(),
+    id: 'sr-rs',
+    type: 'ruleset',
+    name: 'Mixed',
+    policy: 'DIRECT',
+    sources: [
+      { tag: 'On', name: 'On', path: 'on.list', ext: 'list', url: 'https://rules.example.com/on.list' },
+      { tag: 'Off', name: 'Off', path: 'off.list', ext: 'list', url: 'https://rules.example.com/off.list', enabled: false },
+    ],
+  });
+  const srRes = compile(sr, 'shadowrocket', { mode: 'template' });
+  assert.deepEqual(srRes.errors, []);
+  assert.match(srRes.text, /^RULE-SET,https:\/\/rules\.example\.com\/on\.list,DIRECT$/m);
+  assert.match(srRes.text, /^# RULE-SET,https:\/\/rules\.example\.com\/off\.list,DIRECT$/m);
+
+  // 4. stripSecrets redacts sensitive custom ruleset URLs & imgUrl in both ruleSources and rules[].sources
+  const secretProj = newProject();
+  secretProj.clients.clash.ruleSources = [
+    { id: 's1', tag: 'Priv', name: 'Priv', path: 'p.list', ext: 'list', url: 'https://private.example/p.list?token=abc123' },
+    { id: 's2', tag: 'Pub', name: 'Pub', path: 'pub.list', ext: 'list', url: 'https://public.example/pub.list?v=2' },
+  ];
+  secretProj.clients.loon.rules.push({
+    ...newRule(),
+    type: 'ruleset',
+    policy: 'DIRECT',
+    sources: [{ tag: 'PrivLoon', url: 'https://private.example/l.list?api_key=xyz', imgUrl: 'https://img.example/i.png?secret=1' }],
+  });
+  const cleaned = stripSecrets(secretProj);
+  assert.equal(cleaned.clients.clash.ruleSources[0].url, '');
+  assert.equal(cleaned.clients.clash.ruleSources[1].url, 'https://public.example/pub.list?v=2');
+  const cleanedLoonSrc = cleaned.clients.loon.rules.at(-1).sources[0];
+  assert.equal(cleanedLoonSrc.url, '');
+  assert.equal(cleanedLoonSrc.imgUrl, '');
+
+  // 5. mitm-entry.js round-trips Loon, Quantumult X, Shadowrocket remote modules and falls back on multi-line
+  const loonRaw = '[Plugin]\nhttp://script.hub/file/_start_/https://ddgksf2013.top/rewrite/StartUpAds.conf/_end_/StartUpAds.plugin?type=qx-rewrite&target=loon-plugin, policy=PROXY, tag=墨鱼去开屏, enabled=true';
+  const loonParsed = parseMitmRemoteEntry(loonRaw, 'loon');
+  assert.equal(loonParsed.section, 'Plugin');
+  assert.equal(loonParsed.policy, 'PROXY');
+  assert.equal(loonParsed.tag, '墨鱼去开屏');
+  assert.equal(loonParsed.enabledParam, 'true');
+  assert.equal(formatMitmRemoteEntry(loonParsed, 'loon'), loonRaw);
+
+  const qxRaw = '[rewrite_remote]\nhttps://custom.example/rw.conf, tag=CustomRW, update-interval=86400, opt-parser=false, enabled=true';
+  const qxParsed = parseMitmRemoteEntry(qxRaw, 'quantumultx');
+  assert.equal(qxParsed.section, 'rewrite_remote');
+  assert.equal(qxParsed.optParser, 'false');
+  assert.equal(qxParsed.updateInterval, '86400');
+  assert.equal(formatMitmRemoteEntry(qxParsed, 'quantumultx'), qxRaw);
+
+  const srRaw = '[Module]\nhttps://custom.example/demo.sgmodule';
+  const srParsed = parseMitmRemoteEntry(srRaw, 'shadowrocket');
+  assert.equal(srParsed.section, 'Module');
+  assert.equal(srParsed.url, 'https://custom.example/demo.sgmodule');
+  assert.equal(formatMitmRemoteEntry(srParsed, 'shadowrocket'), srRaw);
+
+  assert.equal(parseMitmRemoteEntry('[Plugin]\nhttps://a.example/1.plugin\nhttps://a.example/2.plugin', 'loon'), null);
+  assert.equal(parseMitmRemoteEntry('[Rewrite]\n^https://a.com/ - reject', 'loon'), null);
+  assert.deepEqual(extractIniFragmentMeta('[Rewrite]\n# comment\n^https://a.com/ - reject'), {
+    section: 'Rewrite',
+    firstLine: '^https://a.com/ - reject',
+    lineCount: 1,
+  });
 });

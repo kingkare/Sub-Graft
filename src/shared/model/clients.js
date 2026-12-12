@@ -690,18 +690,72 @@ export function selectedTemplate(project, locale = getLocale()) {
   );
 }
 
+export function extractUrlExtension(url) {
+  try {
+    const pathname = new URL(String(url || "").trim()).pathname;
+    const file = pathname.split("/").filter(Boolean).at(-1) || "";
+    const dot = file.lastIndexOf(".");
+    if (dot <= 0 || dot === file.length - 1) return "";
+    const ext = file.slice(dot + 1).toLowerCase();
+    return /^[a-z0-9]{1,10}$/.test(ext) ? ext : "";
+  } catch {
+    return "";
+  }
+}
+
+export function buildRuleSourceFromUrl(rawUrl, client, overrides = {}) {
+  const url = String(rawUrl || "").trim();
+  let pathname = "";
+  let filename = "";
+  try {
+    const u = new URL(url);
+    pathname = u.pathname.replace(/^\/+/, "");
+    filename = pathname.split("/").filter(Boolean).at(-1) || u.hostname || "";
+  } catch {
+    pathname = url;
+    filename = url.split("/").filter(Boolean).at(-1) || "";
+  }
+  const ext =
+    overrides.ext !== undefined && overrides.ext !== null
+      ? String(overrides.ext)
+      : extractUrlExtension(url);
+  const stem = filename.replace(/\.[^.]+$/, "").trim();
+  const rawTag = String(overrides.tag || stem || "").trim();
+  const tag = rawTag || fileTag({ url: url || "custom" });
+  const name = String(overrides.name || rawTag || filename || tag).trim();
+  const path = overrides.path || pathname || tag;
+  const inferredBehavior =
+    client === "clash" && !overrides.behavior && ext.toLowerCase() === "mrs"
+      ? (() => {
+          const b = inferBehavior(path);
+          return b === "classical" ? "domain" : b;
+        })()
+      : undefined;
+  return {
+    ...overrides,
+    tag,
+    name,
+    path,
+    ext,
+    url,
+    ...(inferredBehavior ? { behavior: inferredBehavior } : {}),
+  };
+}
+
 export function compatible(file, client) {
-  const ext = file.ext.toLowerCase();
+  const ext = String(file?.ext ?? "").trim().toLowerCase();
+  if (!ext) return true;
   if (client === "clash")
-    return ["mrs", "yaml", "yml", "list", "txt"].includes(ext);
+    return ["mrs", "yaml", "yml", "list", "txt", "conf"].includes(ext);
   if (isSingboxClient(client)) return ["srs", "json"].includes(ext);
-  return ext === "list";
+  return ["list", "txt", "conf"].includes(ext);
 }
 
 export function fileTag(file) {
-  if (file.tag) return file.tag;
+  if (file?.tag) return file.tag;
+  const url = String(file?.url || "");
   let h = 2166136261;
-  for (const c of file.url) {
+  for (const c of url) {
     h ^= c.charCodeAt(0);
     h = Math.imul(h, 16777619);
   }
@@ -710,26 +764,53 @@ export function fileTag(file) {
 
 export function configuredRuleSources(config) {
   const files = new Map();
-  for (const source of [
-    ...(config.nativeBase?.ruleProviders || []),
-    ...(config.nativeBase?.route?.rule_set || []),
-    ...(config.rules || []).flatMap((rule) => rule.sources || []),
-  ]) {
-    if (!source.url) continue;
-    let pathname;
+  const mergeSource = (source) => {
+    if (!source || typeof source !== "object" || !source.url) return;
+    let pathname = "";
     try {
       pathname = new URL(source.url).pathname;
     } catch {
-      continue;
+      return;
     }
-    const ext = source.ext || pathname.split(".").at(-1);
-    files.set(source.url, {
-      ...files.get(source.url),
+    const ext =
+      source.ext !== undefined && source.ext !== null
+        ? String(source.ext)
+        : extractUrlExtension(source.url);
+    const key = source.tag || source.url;
+    const prev = files.get(key) || [...files.values()].find((item) => item.url === source.url);
+    const finalKey = prev ? prev.tag || prev.url : key;
+    files.set(finalKey, {
+      ...prev,
       ...source,
-      name: source.name || source.tag || pathname.split("/").at(-1),
-      path: source.path || pathname.replace(/^\//, ""),
+      name:
+        source.name ||
+        source.tag ||
+        prev?.name ||
+        pathname.split("/").filter(Boolean).at(-1) ||
+        finalKey,
+      path: source.path || prev?.path || pathname.replace(/^\/+/, ""),
       ext,
     });
+  };
+  if (Array.isArray(config?.ruleSources)) {
+    for (const source of config.ruleSources) mergeSource(source);
+  }
+  for (const source of [
+    ...(config?.nativeBase?.ruleProviders || []),
+    ...(config?.nativeBase?.route?.rule_set || []),
+    ...(config?.rules || []).flatMap((rule) => rule.sources || []),
+  ]) {
+    if (Array.isArray(config?.ruleSources)) {
+      const tag = String(source?.tag || "").trim();
+      const url = String(source?.url || "").trim();
+      if (
+        (tag && files.has(tag)) ||
+        (url && [...files.values()].some((item) => item.url === url))
+      ) {
+        continue;
+      }
+    }
+    mergeSource(source);
   }
   return [...files.values()];
 }

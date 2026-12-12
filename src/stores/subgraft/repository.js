@@ -2,12 +2,14 @@ import { markRaw } from "vue";
 import { resolveLocale, tx } from "../../shared/i18n.js";
 import {
   CLIENTS,
+  buildRuleSourceFromUrl,
   clone,
   compatible,
   configuredRuleSources,
   fileTag,
   newRule,
 } from "../../shared/model.js";
+import { validateRuleSourceUrl } from "../../shared/compiler/shared.js";
 
 const REPO_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -22,6 +24,8 @@ export function createRepositoryController({
   toast,
   openModal,
   closeModal,
+  addRuleSourcesFromPicker,
+  ensureRuleSourcesInclude,
 }) {
   const currentLocale = () => locale?.value ?? resolveLocale(state?.project?.preferences?.locale);
   const tr = (zh, en) => (t ? t(zh, en) : tx(zh, en, currentLocale()));
@@ -138,11 +142,36 @@ export function createRepositoryController({
     if (!rule && !state.repoLoaded && !state.repoBusy) void loadRepo();
   }
 
+  function addCustomRuleSourceToSelection(rawUrl, rawTag = "") {
+    const url = String(rawUrl || "").trim();
+    const loc = currentLocale();
+    if (!url) throw Error(tr("请输入规则集地址", "Please enter a ruleset URL"));
+    const normalized = validateRuleSourceUrl(url, loc);
+    const client = state.project.client;
+    const tag = String(rawTag || "").trim();
+    const file = buildRuleSourceFromUrl(
+      normalized,
+      client,
+      tag ? { tag, name: tag } : {},
+    );
+    if (!compatible(file, client)) {
+      throw Error(
+        tr(
+          `${file.path || file.name} 不适用于 ${CLIENTS[client].name}`,
+          `${file.path || file.name} is not compatible with ${CLIENTS[client].name}`,
+        ),
+      );
+    }
+    state.selectionFiles.set(file.url, file);
+    state.selectedFiles.add(file.url);
+    return file;
+  }
+
   function confirmRuleSources() {
     if (state.activeRuleId) {
       const rule = cfg.value.rules.find((r) => r.id === state.activeRuleId);
       if (!rule) throw Error(tr("规则已被删除", "Rule has been deleted"));
-      rule.sources = [...state.selectedFiles]
+      const nextSources = [...state.selectedFiles]
         .map((url) => state.selectionFiles.get(url))
         .filter(Boolean)
         .map((file) => ({
@@ -151,6 +180,8 @@ export function createRepositoryController({
             ? { tag: file.tag || file.name || fileTag(file) }
             : {}),
         }));
+      rule.sources = nextSources;
+      ensureRuleSourcesInclude?.(nextSources);
       closeModal();
       save({ markCustom: true });
       toast(tr("规则集已更新。", "Rulesets updated."));
@@ -169,20 +200,30 @@ export function createRepositoryController({
           compatible(f, state.project.client),
       );
       if (!files.length) throw Error(tr("请先选择兼容的规则文件", "Please select at least one compatible ruleset file"));
-      const r = {
-        ...newRule(),
-        type: "ruleset",
-        sources: files.map((file) => ({
-          ...clone(file),
-          ...(CLIENTS[state.project.client].ruleSetNames
-            ? { tag: file.tag || file.name || fileTag(file) }
-            : {}),
-        })),
-      };
-      cfg.value.rules.push(r);
-      closeModal();
-      save({ markCustom: true });
-      toast(tr("已添加 " + files.length + " 个规则集。", `Added ${files.length} ruleset(s).`));
+      if (addRuleSourcesFromPicker) {
+        const added = addRuleSourcesFromPicker(files);
+        closeModal();
+        toast(
+          added
+            ? tr("已添加 " + added + " 个规则集。", `Added ${added} ruleset(s).`)
+            : tr("所选规则集已存在。", "Selected rulesets already exist."),
+        );
+      } else {
+        const r = {
+          ...newRule(),
+          type: "ruleset",
+          sources: files.map((file) => ({
+            ...clone(file),
+            ...(CLIENTS[state.project.client].ruleSetNames
+              ? { tag: file.tag || file.name || fileTag(file) }
+              : {}),
+          })),
+        };
+        cfg.value.rules.push(r);
+        closeModal();
+        save({ markCustom: true });
+        toast(tr("已添加 " + files.length + " 个规则集。", `Added ${files.length} ruleset(s).`));
+      }
     }
   }
 
@@ -191,6 +232,7 @@ export function createRepositoryController({
     resetRepo,
     loadRepo,
     openRulePicker,
+    addCustomRuleSourceToSelection,
     confirmRuleSources,
     dispose,
   };

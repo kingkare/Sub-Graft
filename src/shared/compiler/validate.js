@@ -1072,27 +1072,21 @@ function validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, 
           addError(
             "rules",
             tx(
-              f.path + " 不适用于 " + CLIENTS[client].name,
-              f.path + " is not compatible with " + CLIENTS[client].name,
+              (f.path || f.tag || f.url) + " 不适用于 " + CLIENTS[client].name,
+              (f.path || f.tag || f.url) + " is not compatible with " + CLIENTS[client].name,
               locale,
             ),
           );
-        try {
-          if (new URL(f.url).protocol !== "https:")
-            addError("rules", tx("规则集地址须使用 HTTPS", "Ruleset URL must use HTTPS", locale));
-        } catch {
-          addError("rules", tx("规则集 URL 无效", "Invalid ruleset URL", locale));
-        }
         if (
           client === "clash" &&
           String(f.ext || "").toLowerCase() === "mrs" &&
-          (f.behavior || inferBehavior(f.path)) === "classical"
+          (f.behavior || inferBehavior(f.path || "")) === "classical"
         )
           addError(
             "rules",
             tx(
-              "MRS 必须指定 domain 或 ipcidr 类型：" + f.path,
-              "MRS ruleset must specify domain or ipcidr behavior: " + f.path,
+              "MRS 必须指定 domain 或 ipcidr 类型：" + (f.path || f.tag || f.url),
+              "MRS ruleset must specify domain or ipcidr behavior: " + (f.path || f.tag || f.url),
               locale,
             ),
           );
@@ -1495,6 +1489,7 @@ function validateSingboxDnsAndRefs(c, outboundNameSet, addError, addWarning, loc
   const needsFallbackRuleDownload =
     !c.ruleDownload &&
     sources(c).some((f) => {
+      if (String(f.downloadDetour || "").trim()) return false;
       const old = baseRuleSets.get(f.tag);
       if (typeof old?.http_client === "string" && old.http_client.trim()) return false;
       const oldDetour = old?.http_client && typeof old.http_client === "object" ? old.http_client.detour : "";
@@ -1504,7 +1499,7 @@ function validateSingboxDnsAndRefs(c, outboundNameSet, addError, addWarning, loc
     addError("rules", tx("规则下载策略不存在", "Ruleset download policy does not exist", locale));
 }
 
-export function validate(c, client, mode = "template", { remoteSubscriptions = [], locale = getLocale() } = {}) {
+export function validate(c, client, mode = "template", { remoteSubscriptions = [], locale = getLocale(), policy = {} } = {}) {
   const issueMap = new Map();
   const warningMap = new Map();
   const addError = (section, message) => {
@@ -1595,9 +1590,78 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
 
   validateGroups(c, client, mode, { outboundNameSet, nodeNameSet, remoteSubscriptions }, addError, addWarning, locale);
   validateRemoteProviders(c, client, addError, locale);
+  if (Array.isArray(c.ruleSources)) {
+    const seenSourceTags = new Set();
+    for (const f of c.ruleSources) {
+      if (!f || typeof f !== "object") continue;
+      const tag = String(f.tag || "").trim();
+      if (!tag) {
+        addError("rules", tx("规则集标识不能为空", "Ruleset tag cannot be empty", locale));
+      } else if (seenSourceTags.has(tag)) {
+        addError("rules", tx("规则集标识重复：" + tag, "Duplicate ruleset tag: " + tag, locale));
+      } else {
+        seenSourceTags.add(tag);
+      }
+      if (!String(f.url || "").trim()) {
+        addError(
+          "rules",
+          tx(
+            "规则集「" + (tag || f.name || "未命名") + "」缺少地址",
+            'Ruleset "' + (tag || f.name || "Unnamed") + '" is missing a URL',
+            locale,
+          ),
+        );
+      }
+      if (!compatible(f, client)) {
+        addError(
+          "rules",
+          tx(
+            (f.path || tag || f.url) + " 不适用于 " + CLIENTS[client].name,
+            (f.path || tag || f.url) + " is not compatible with " + CLIENTS[client].name,
+            locale,
+          ),
+        );
+      }
+      if (
+        client === "clash" &&
+        String(f.ext || "").toLowerCase() === "mrs" &&
+        (f.behavior || inferBehavior(f.path || "")) === "classical"
+      ) {
+        addError(
+          "rules",
+          tx(
+            "MRS 必须指定 domain 或 ipcidr 类型：" + (f.path || tag || f.url),
+            "MRS ruleset must specify domain or ipcidr behavior: " + (f.path || tag || f.url),
+            locale,
+          ),
+        );
+      }
+      if (client === "clash" && String(f.proxy || "").trim() && !rulePolicySet.has(String(f.proxy).trim())) {
+        addError(
+          "rules",
+          tx(
+            "规则集「" + (tag || f.url) + "」的下载代理不存在：" + f.proxy,
+            'Download proxy for ruleset "' + (tag || f.url) + '" does not exist: ' + f.proxy,
+            locale,
+          ),
+        );
+      }
+      if (isSb && String(f.downloadDetour || "").trim() && !outboundNameSet.has(String(f.downloadDetour).trim())) {
+        addError(
+          "rules",
+          tx(
+            "规则集「" + (tag || f.url) + "」的下载出站不存在：" + f.downloadDetour,
+            'Download detour for ruleset "' + (tag || f.url) + '" does not exist: ' + f.downloadDetour,
+            locale,
+          ),
+        );
+      }
+    }
+  }
   for (const file of sources(c)) {
+    if (!String(file.url || "").trim()) continue;
     try {
-      validateRuleSourceUrl(file.url, locale);
+      validateRuleSourceUrl(file.url, locale, policy);
     } catch (err) {
       addError("rules", err.message);
     }
@@ -1976,7 +2040,7 @@ export function validatePublishedArtifact(client, text, policy = {}) {
     ) {
       for (const provider of Object.values(parsed["rule-providers"])) {
         if (provider && typeof provider === "object" && provider.url !== undefined) {
-          validateRuleSourceUrl(provider.url, locale);
+          validateRuleSourceUrl(provider.url, locale, policy);
         }
       }
     }
@@ -2049,7 +2113,7 @@ export function validatePublishedArtifact(client, text, policy = {}) {
       if (Array.isArray(parsed.route?.rule_set)) {
         for (const entry of parsed.route.rule_set) {
           if (entry && typeof entry === "object" && entry.url !== undefined) {
-            validateRuleSourceUrl(entry.url, locale);
+            validateRuleSourceUrl(entry.url, locale, policy);
           }
         }
       }
@@ -2076,18 +2140,18 @@ export function validatePublishedArtifact(client, text, policy = {}) {
       if (client === "quantumultx" && lower === "filter_remote") {
         for (const rawLine of list) {
           const url = rawLine.split(",")[0]?.trim();
-          if (url) validateRuleSourceUrl(url, locale);
+          if (url) validateRuleSourceUrl(url, locale, policy);
         }
       } else if (client === "loon" && lower === "remote rule") {
         for (const rawLine of list) {
           const url = rawLine.split(",")[0]?.trim();
-          if (url) validateRuleSourceUrl(url, locale);
+          if (url) validateRuleSourceUrl(url, locale, policy);
         }
       } else if (client === "shadowrocket" && lower === "rule") {
         for (const rawLine of list) {
           const parts = rawLine.split(",");
           if (/^rule-set$/i.test(parts[0]?.trim() || "") && parts[1]?.trim()) {
-            validateRuleSourceUrl(parts[1].trim(), locale);
+            validateRuleSourceUrl(parts[1].trim(), locale, policy);
           }
         }
       } else if (client === "shadowrocket" && lower === "remote rule") {
@@ -2096,7 +2160,7 @@ export function validatePublishedArtifact(client, text, policy = {}) {
           const url = /^rule-set$/i.test(parts[0]?.trim() || "")
             ? parts[1]?.trim()
             : parts[0]?.trim();
-          if (url) validateRuleSourceUrl(url, locale);
+          if (url) validateRuleSourceUrl(url, locale, policy);
         }
       } else if (client === "quantumultx" && lower === "server_remote") {
         for (const rawLine of list) {

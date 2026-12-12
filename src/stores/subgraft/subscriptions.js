@@ -798,7 +798,7 @@ export function createSubscriptionController({
     }
   }
 
-  function saveSource(index, { name, url: rawUrl }) {
+  function saveSource(index, { name, url: rawUrl, insertAt }) {
     const trimmedUrl = String(rawUrl || "").trim();
     let parsed;
     try {
@@ -828,6 +828,9 @@ export function createSubscriptionController({
           : { nodesByClient: {}, liveNodesByClient: {}, nodeCounts: {}, info: null, warnings: [], updatedAt: null }),
       };
       if (prev.url !== trimmedUrl) rebuildClientNodes(prev.id);
+    } else if (Number.isInteger(insertAt)) {
+      const pos = Math.max(0, Math.min(insertAt, state.project.subscriptions.length));
+      state.project.subscriptions.splice(pos, 0, entry);
     } else {
       state.project.subscriptions.push(entry);
     }

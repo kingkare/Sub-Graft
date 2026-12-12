@@ -879,6 +879,48 @@ function buildSingboxInbound(item, locale = getLocale(), isLx = false) {
   return obj;
 }
 
+function buildSingboxRuleSet(f, baseRuleSetByTag, c, outboundRef) {
+  const tag = f.tag || fileTag(f);
+  const old = baseRuleSetByTag.get(tag) || {};
+  const oldHttpClient = old.http_client;
+  const oldHttpClientObj =
+    oldHttpClient && typeof oldHttpClient === "object" && !Array.isArray(oldHttpClient)
+      ? structuredClone(oldHttpClient)
+      : null;
+  const explicitDetour = String(f.downloadDetour || "").trim();
+  const httpClient = explicitDetour
+    ? {
+        ...(oldHttpClientObj || {}),
+        detour: outboundRef(explicitDetour),
+      }
+    : typeof oldHttpClient === "string" && oldHttpClient.trim() && !c.ruleDownload
+      ? oldHttpClient.trim()
+      : {
+          ...(oldHttpClientObj || {}),
+          detour: outboundRef(
+            c.ruleDownload || oldHttpClientObj?.detour || "PROXY",
+          ),
+        };
+  const extLower = String(f.ext || "").trim().toLowerCase();
+  const format =
+    f.format === "binary" || f.format === "source"
+      ? f.format
+      : extLower === "json"
+        ? "source"
+        : extLower === "srs"
+          ? "binary"
+          : old.format || "binary";
+  return {
+    ...structuredClone(old),
+    type: "remote",
+    tag,
+    format,
+    url: f.url,
+    http_client: httpClient,
+    update_interval: String(f.updateInterval || "").trim() || old.update_interval || "1d",
+  };
+}
+
 export function singboxConfig(
   c,
   rawConfig = null,
@@ -959,10 +1001,14 @@ export function singboxConfig(
   }
 
   const dnsRules = [];
+  const activeDnsRuleById = new Map(
+    (d.rules || []).filter((r) => r?.id).map((r) => [r.id, r]),
+  );
   for (const [idx, r] of (rawConfig ? rawConfig.dns?.rules || [] : d.rules).entries()) {
-    const active = rawConfig ? isEntryEnabled(rawConfig, "dns.rules", r, idx) : true;
-    if (active) {
-      dnsRules.push(...buildSingboxDnsRule(r, ctx));
+    const enabled = rawConfig ? isEntryEnabled(rawConfig, "dns.rules", r, idx) : true;
+    const activeRule = rawConfig && r?.id ? activeDnsRuleById.get(r.id) : enabled ? r : null;
+    if (enabled && activeRule) {
+      dnsRules.push(...buildSingboxDnsRule(activeRule, ctx));
     } else if (comments) {
       let blocks;
       try {
@@ -980,6 +1026,9 @@ export function singboxConfig(
   }
 
   const enabledRouteRules = (c.rules || []).filter((r) => r.enabled !== false);
+  const activeRouteRuleById = new Map(
+    (c.rules || []).filter((r) => r?.id).map((r) => [r.id, r]),
+  );
   const nativeRouteAnchors = c.nativeRouteAnchors || [];
   const anchorsByPosition = new Map();
   for (const anchor of nativeRouteAnchors) {
@@ -1001,11 +1050,12 @@ export function singboxConfig(
   let enabledRuleIdx = 0;
   pushAnchors(0);
   for (const [idx, r] of (rawConfig ? rawConfig.rules || [] : c.rules).entries()) {
-    const active = rawConfig
+    const enabled = rawConfig
       ? isEntryEnabled(rawConfig, "rules", r, idx)
       : r.enabled !== false;
-    if (active) {
-      routeRules.push(...buildSingboxRouteRule(r, ctx));
+    const activeRule = rawConfig && r?.id ? activeRouteRuleById.get(r.id) : enabled ? r : null;
+    if (enabled && activeRule) {
+      routeRules.push(...buildSingboxRouteRule(activeRule, ctx));
       enabledRuleIdx++;
       pushAnchors(enabledRuleIdx);
     } else if (comments) {
@@ -1043,39 +1093,68 @@ export function singboxConfig(
 
   const baseRuleSets = base.route?.rule_set || [];
   const baseRuleSetByTag = new Map(baseRuleSets.map((x) => [x.tag, x]));
-  const configuredSources = sources(c),
-    sourceTags = new Set(configuredSources.map((f) => f.tag)),
-    sets = [
-      ...baseRuleSets
-        .filter((x) => !sourceTags.has(x.tag) && referencedRuleSetTags.has(x.tag))
-        .map((x) => structuredClone(x)),
-      ...configuredSources.map((f) => {
-        const old = baseRuleSetByTag.get(f.tag) || {};
-        const oldHttpClient = old.http_client;
-        const oldHttpClientObj =
-          oldHttpClient && typeof oldHttpClient === "object" && !Array.isArray(oldHttpClient)
-            ? structuredClone(oldHttpClient)
-            : null;
-        const httpClient =
-          typeof oldHttpClient === "string" && oldHttpClient.trim() && !c.ruleDownload
-            ? oldHttpClient.trim()
-            : {
-                ...(oldHttpClientObj || {}),
-                detour: outboundRef(
-                  c.ruleDownload || oldHttpClientObj?.detour || "PROXY",
-                ),
-              };
-        return {
-          ...structuredClone(old),
-          type: "remote",
-          tag: f.tag,
-          format: String(f.ext || "").toLowerCase() === "srs" ? "binary" : "source",
-          url: f.url,
-          http_client: httpClient,
-          update_interval: old.update_interval || "1d",
-        };
-      }),
-    ];
+  const configuredSources = sources(c);
+  const sets = [];
+  if (Array.isArray(c.ruleSources)) {
+    const includedTags = new Set();
+    if (rawConfig && comments && Array.isArray(rawConfig.ruleSources)) {
+      const activeSourceById = new Map(
+        c.ruleSources.map((src, i) => [src.id || src.tag || i, src]),
+      );
+      for (const [idx, src] of rawConfig.ruleSources.entries()) {
+        const active = isEntryEnabled(rawConfig, "ruleSources", src, idx);
+        const tag = src.tag || fileTag(src);
+        if (active) {
+          const item = activeSourceById.get(src.id || src.tag || idx) || src;
+          if (!includedTags.has(tag)) {
+            includedTags.add(tag);
+            sets.push(buildSingboxRuleSet(item, baseRuleSetByTag, c, outboundRef));
+          }
+        } else if (String(src?.url || "").trim()) {
+          addArrayComment(
+            comments,
+            "route.rule_set",
+            sets.length,
+            JSON.stringify(
+              buildSingboxRuleSet(src, baseRuleSetByTag, c, outboundRef),
+              null,
+              2,
+            ),
+          );
+        }
+      }
+    } else {
+      for (const f of c.ruleSources) {
+        const tag = f.tag || fileTag(f);
+        if (!includedTags.has(tag)) {
+          includedTags.add(tag);
+          sets.push(buildSingboxRuleSet(f, baseRuleSetByTag, c, outboundRef));
+        }
+      }
+    }
+    for (const x of baseRuleSets) {
+      if (!includedTags.has(x.tag) && referencedRuleSetTags.has(x.tag)) {
+        includedTags.add(x.tag);
+        sets.push(structuredClone(x));
+      }
+    }
+    for (const f of configuredSources) {
+      if (!includedTags.has(f.tag)) {
+        includedTags.add(f.tag);
+        sets.push(buildSingboxRuleSet(f, baseRuleSetByTag, c, outboundRef));
+      }
+    }
+  } else {
+    const sourceTags = new Set(configuredSources.map((f) => f.tag));
+    for (const x of baseRuleSets) {
+      if (!sourceTags.has(x.tag) && referencedRuleSetTags.has(x.tag)) {
+        sets.push(structuredClone(x));
+      }
+    }
+    for (const f of configuredSources) {
+      sets.push(buildSingboxRuleSet(f, baseRuleSetByTag, c, outboundRef));
+    }
+  }
 
   const out = {
     log: {

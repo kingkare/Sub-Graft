@@ -2,7 +2,7 @@ import YAML from "yaml";
 import { tx } from "../i18n.js";
 import {
   CLASH_LISTENER_TYPES, SUBSCRIPTION_ALL_ID, SUBSCRIPTION_MANUAL_ID,
-  fileTag, uid, newClashListener, newRule, lines, ruleTypesFor, withoutRemoteNodes,
+  extractUrlExtension, fileTag, uid, newClashListener, newRule, lines, ruleTypesFor, withoutRemoteNodes,
 } from "../model.js";
 import { FORBIDDEN_KEYS, groupIncludedSubscriptions, groupSources, parseDurationSeconds, ruleMap } from "../compiler/shared.js";
 import { clashExcludeFilter, clashSubscriptions } from "../compiler/clash.js";
@@ -129,15 +129,19 @@ function syncClashRemoteProviders(parsedProviders, remote, c) {
 function buildClashProviderSource(tag, raw, existing) {
   const url = String(raw?.url || existing?.url || "").trim();
   let path = existing?.path || tag;
-  let ext = existing?.ext || (raw?.format === "yaml" ? "yaml" : raw?.format === "text" ? "list" : "mrs");
+  let ext =
+    existing?.ext !== undefined && existing?.ext !== null
+      ? String(existing.ext)
+      : raw?.format === "yaml"
+        ? "yaml"
+        : raw?.format === "text"
+          ? "list"
+          : "mrs";
   if (url && url !== existing?.url) {
     try {
-      const pathname = new URL(url).pathname.slice(1);
-      if (pathname) {
-        path = pathname;
-        const parsedExt = pathname.split(".").at(-1);
-        if (parsedExt) ext = parsedExt;
-      }
+      const pathname = new URL(url).pathname.replace(/^\/+/, "");
+      if (pathname) path = pathname;
+      ext = extractUrlExtension(url);
     } catch {
       // Keep fallback path/ext for draft URLs.
     }
@@ -149,7 +153,19 @@ function buildClashProviderSource(tag, raw, existing) {
   const explicitFormat = ["mrs", "yaml", "text"].includes(rawFormat)
     ? rawFormat
     : existing?.format || "";
+  const effectiveFormat = explicitFormat || inferredFormat;
+  const defaultCacheExt =
+    extLower || (effectiveFormat === "mrs" ? "mrs" : effectiveFormat === "yaml" ? "yaml" : "list");
+  const defaultCachePath = "./rules/" + tag + "." + defaultCacheExt;
+  const rawCachePath = typeof raw?.path === "string" ? raw.path.trim() : "";
+  const cachePath =
+    rawCachePath && rawCachePath !== defaultCachePath
+      ? rawCachePath
+      : !rawCachePath && existing?.cachePath
+        ? existing.cachePath
+        : "";
   return {
+    ...(existing?.id ? { id: existing.id } : {}),
     tag,
     name: existing?.name || tag,
     path,
@@ -158,6 +174,7 @@ function buildClashProviderSource(tag, raw, existing) {
     ...(explicitFormat && explicitFormat !== inferredFormat ? { format: explicitFormat } : {}),
     ...(raw?.behavior ? { behavior: String(raw.behavior) } : existing?.behavior ? { behavior: existing.behavior } : {}),
     ...(raw?.proxy ? { proxy: String(raw.proxy) } : {}),
+    ...(cachePath ? { cachePath } : {}),
     ...(raw?.interval !== undefined
       ? { interval: intVal(raw.interval, 86400) }
       : existing?.interval !== undefined
@@ -542,14 +559,18 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
 
   if (section === "rules" && Array.isArray(parsed.rules)) {
     const existingProviders = new Map();
-    for (const source of c.nativeBase?.ruleProviders || []) {
+    for (const source of c.ruleSources || []) {
       const tag = source.tag || fileTag(source);
       if (tag) existingProviders.set(tag, source);
+    }
+    for (const source of c.nativeBase?.ruleProviders || []) {
+      const tag = source.tag || fileTag(source);
+      if (tag && !existingProviders.has(tag)) existingProviders.set(tag, source);
     }
     for (const rule of c.rules || []) {
       for (const source of rule.sources || []) {
         const tag = source.tag || fileTag(source);
-        if (tag) existingProviders.set(tag, source);
+        if (tag && !existingProviders.has(tag)) existingProviders.set(tag, source);
       }
     }
     const providersByTag = new Map(existingProviders);
@@ -723,6 +744,27 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
         c.nativeBase = { ...(c.nativeBase || {}), ruleProviders: extraRuleProviders };
       } else if (c.nativeBase?.ruleProviders) {
         delete c.nativeBase.ruleProviders;
+      }
+      const parsedProviderTags = Object.entries(parsedProviders)
+        .filter(([, raw]) => raw && typeof raw === "object" && !Array.isArray(raw))
+        .map(([tag]) => tag);
+      const hasStandaloneProviders = parsedProviderTags.some(
+        (tag) => !rulesetTags.has(tag) && !extraProviderTags.has(tag),
+      );
+      if (Array.isArray(c.ruleSources) || hasStandaloneProviders) {
+        const sourceMatcher = createEntryMatcher(c, "ruleSources", c.ruleSources || []);
+        const nextSources = parsedProviderTags.map((tag) => {
+          const matched = sourceMatcher.take((s) => (s.tag || fileTag(s)) === tag);
+          const built = providersByTag.get(tag);
+          return sourceMatcher.track(
+            {
+              ...built,
+              id: matched?.item?.id || built?.id || tag || uid(),
+            },
+            matched,
+          );
+        });
+        c.ruleSources = sourceMatcher.preserveDisabled(nextSources);
       }
     }
   }

@@ -1,20 +1,27 @@
 import { markRaw, toRaw } from "vue";
 import { resolveLocale, tx } from "../../shared/i18n.js";
-import { isObjectConfig } from "../../shared/section-meta.js";
+import { isObjectConfig, isRemoteFragment } from "../../shared/section-meta.js";
 import {
+  CLIENTS,
   SINGBOX_GROUP_TYPES,
   SUBSCRIPTION_ALL_ID,
   SUBSCRIPTION_MANUAL_ID,
+  buildRuleSourceFromUrl,
   clone,
+  configuredRuleSources,
   defaultClient,
   entryStateKey,
+  extractUrlExtension,
+  fileTag,
   isSingboxClient,
+  lines,
   newClashListener,
   newRule,
   newSingboxInbound,
   newXrayExtraInbound,
   nodeSubscriptionIds,
   reorder,
+  splitLines,
   supportsOptionalSubscriptionNodes,
   supportsRemoteSubscriptions,
   uid,
@@ -235,7 +242,6 @@ export function createConfigMutations({
     };
     const pos = Math.max(0, Math.min(index, cfg.value.rules.length));
     cfg.value.rules.splice(pos, 0, rule);
-    state.expandedEntries.add(entryKey("rules", rule.id));
     save({ markCustom: true });
     if (type === "ruleset") openRulePicker(rule.id);
     return rule;
@@ -258,17 +264,471 @@ export function createConfigMutations({
         ? list.length
         : Math.max(0, Math.min(list.length, index));
     list.splice(pos, 0, entry);
-    state.expandedEntries.add(entryKey("extensions:" + key, entry.id));
     save({ markCustom: true });
     return entry;
   }
 
-  function deleteNativeExtension(key, id) {
+  function addFilteredNativeExtension(key, remote, filteredIndex, values = "", name = "") {
+    const list = (cfg.value.nativeExtensionEntries[key] ??= []);
+    const isRemote = Boolean(remote);
+    const matchingIndices = [];
+    for (let i = 0; i < list.length; i++) {
+      if (isRemoteFragment(list[i], key) === isRemote) matchingIndices.push(i);
+    }
+    let insertAt;
+    if (filteredIndex === undefined || filteredIndex >= matchingIndices.length) {
+      insertAt = matchingIndices.length
+        ? matchingIndices[matchingIndices.length - 1] + 1
+        : list.length;
+    } else {
+      const clamped = Math.max(0, filteredIndex);
+      insertAt = matchingIndices[clamped] ?? list.length;
+    }
+    return addNativeExtension(key, values, name, insertAt, isRemote);
+  }
+
+  function deleteNativeExtension(key, id, { filteredZone, filteredIndex } = {}) {
     const list = cfg.value.nativeExtensionEntries[key] || [];
     const idx = list.findIndex((item) => item.id === id);
     cfg.value.nativeExtensionEntries[key] = list.filter((item) => item.id !== id);
     deferExpandedDelete(entryKey("extensions:" + key, id));
     shiftAddPositionAfterDelete("extensions:" + key, idx);
+    if (filteredZone && Number.isInteger(filteredIndex) && filteredIndex >= 0) {
+      shiftAddPositionAfterDelete(filteredZone, filteredIndex);
+    }
+    save({ markCustom: true });
+  }
+
+  function ensureRuleSources() {
+    if (!Array.isArray(cfg.value.ruleSources)) {
+      cfg.value.ruleSources = configuredRuleSources(cfg.value).map((item) => ({
+        ...clone(item),
+        id: String(item.id || item.tag || item.url || uid()),
+        tag: item.tag || fileTag(item),
+      }));
+    }
+    return cfg.value.ruleSources;
+  }
+
+  function ensureRuleSourcesInclude(files = []) {
+    if (!Array.isArray(cfg.value.ruleSources) || !Array.isArray(files) || !files.length) return;
+    const list = cfg.value.ruleSources;
+    for (const file of files) {
+      if (!file || typeof file !== "object") continue;
+      const url = String(file.url || "").trim();
+      const tag = String(file.tag || file.name || (url ? fileTag(file) : "")).trim();
+      if (!tag && !url) continue;
+      const exists = list.some(
+        (item) => (tag && (item.tag || fileTag(item)) === tag) || (url && item.url === url),
+      );
+      if (!exists) {
+        list.push({
+          ...clone(file),
+          id: String(file.id || uid()),
+          tag: tag || fileTag(file),
+          name: file.name || tag || fileTag(file),
+          ext: file.ext !== undefined && file.ext !== null ? String(file.ext) : extractUrlExtension(url),
+        });
+      }
+    }
+  }
+
+  function addRuleSource(index = 0, overrides = {}) {
+    const list = ensureRuleSources();
+    const existingTags = list.map((s) => s.tag || fileTag(s)).filter(Boolean);
+    const client = state.project.client;
+    let entry;
+    if (String(overrides.url || "").trim()) {
+      const built = buildRuleSourceFromUrl(overrides.url, client, overrides);
+      const tag = uniqueLabel(existingTags, built.tag || "custom-ruleset");
+      entry = {
+        ...built,
+        id: uid(),
+        tag,
+        name: overrides.name || tag,
+      };
+    } else {
+      const tag = uniqueLabel(existingTags, overrides.tag || "custom-ruleset");
+      entry = {
+        id: uid(),
+        tag,
+        name: overrides.name || tag,
+        path: tag,
+        ext: "",
+        url: "",
+        ...(client === "clash" ? { behavior: overrides.behavior || "classical" } : {}),
+        ...(overrides.format ? { format: overrides.format } : {}),
+      };
+    }
+    const pos = Math.max(0, Math.min(index, list.length));
+    list.splice(pos, 0, entry);
+    save({ markCustom: true });
+    return entry;
+  }
+
+  function addRuleSourcesFromPicker(files = []) {
+    const client = state.project.client;
+    if (client === "clash" || isSingboxClient(client)) {
+      const list = ensureRuleSources();
+      let pos = addPosition("ruleSources", list.length, list.length);
+      let added = 0;
+      for (const file of files) {
+        const url = String(file.url || "").trim();
+        if (!url) continue;
+        if (list.some((item) => item.url === url)) continue;
+        const existingTags = list.map((s) => s.tag || fileTag(s)).filter(Boolean);
+        const baseTag = String(file.tag || file.name || fileTag(file)).trim();
+        const tag = uniqueLabel(existingTags, baseTag);
+        const entry = {
+          ...clone(file),
+          id: uid(),
+          tag,
+          name: file.name || tag,
+          ext: file.ext !== undefined && file.ext !== null ? String(file.ext) : extractUrlExtension(url),
+        };
+        list.splice(pos, 0, entry);
+        pos++;
+        added++;
+      }
+      if (added) {
+        setAddPosition("ruleSources", pos);
+        save({ markCustom: true });
+      }
+      return added;
+    }
+    // iOS clients: create one ruleset rule per selected file at online-rules add position
+    const rulesetCount = (cfg.value.rules || []).filter((r) => r.type === "ruleset").length;
+    let pos = addPosition("online-rules", rulesetCount, rulesetCount);
+    let added = 0;
+    for (const file of files) {
+      const url = String(file.url || "").trim();
+      if (!url) continue;
+      const tag = CLIENTS[client]?.ruleSetNames
+        ? String(file.tag || file.name || fileTag(file)).trim()
+        : String(file.tag || file.name || "").trim();
+      const source = {
+        ...clone(file),
+        ext: file.ext !== undefined && file.ext !== null ? String(file.ext) : extractUrlExtension(url),
+        ...(CLIENTS[client]?.ruleSetNames ? { tag } : {}),
+      };
+      addOnlineRule(pos, {
+        name: tag || file.name || "",
+        source,
+        policy: cfg.value.final || "PROXY",
+        skipSave: true,
+      });
+      pos++;
+      added++;
+    }
+    if (added) {
+      setAddPosition("online-rules", pos);
+      save({ markCustom: true });
+    }
+    return added;
+  }
+
+  function replaceClashRuleSetTags(rawText, prevTag, nextTag) {
+    if (typeof rawText !== "string" || !rawText.includes("rule-set:")) return rawText;
+    const out = [];
+    for (const item of splitLines(rawText)) {
+      if (!item.startsWith("rule-set:")) {
+        out.push(item);
+        continue;
+      }
+      const tags = item
+        .slice("rule-set:".length)
+        .split(",")
+        .map((tag) => tag.replace(/^rule-set:/, "").trim())
+        .filter(Boolean)
+        .map((tag) => (tag === prevTag ? nextTag : tag))
+        .filter(Boolean);
+      if (tags.length) out.push("rule-set:" + [...new Set(tags)].join(","));
+    }
+    return out.join("\n");
+  }
+
+  function updateRuleSource(id, patch = {}, { typingGroup } = {}) {
+    const list = ensureRuleSources();
+    const idx = list.findIndex((item) => item.id === id || item.tag === id);
+    if (idx < 0) return null;
+    const item = list[idx];
+    const prevTag = item.tag || fileTag(item);
+    const prevUrl = String(item.url || "").trim();
+    const next = { ...item };
+
+    if (patch.tag !== undefined) {
+      const cleanTag = String(patch.tag).trim();
+      next.tag = cleanTag;
+      if (!next.name || next.name === prevTag) next.name = cleanTag;
+    }
+    if (patch.url !== undefined) {
+      const cleanUrl = String(patch.url).trim();
+      next.url = cleanUrl;
+      if (patch.ext === undefined) {
+        next.ext = extractUrlExtension(cleanUrl);
+      }
+      try {
+        const pathname = new URL(cleanUrl).pathname.replace(/^\/+/, "");
+        if (pathname) next.path = pathname;
+      } catch {
+        if (cleanUrl) next.path = cleanUrl;
+      }
+    }
+    if (patch.ext !== undefined) next.ext = String(patch.ext).trim();
+    if (patch.name !== undefined) next.name = String(patch.name).trim();
+    for (const key of [
+      "behavior",
+      "format",
+      "interval",
+      "proxy",
+      "cachePath",
+      "updateInterval",
+      "downloadDetour",
+    ]) {
+      if (patch[key] !== undefined) {
+        const val = typeof patch[key] === "string" ? patch[key].trim() : patch[key];
+        if (val === "" || val === null || val === undefined) delete next[key];
+        else next[key] = val;
+      }
+    }
+
+    const nextTag = next.tag || fileTag(next);
+    list.splice(idx, 1, next);
+
+    const matchesSource = (src) =>
+      src &&
+      typeof src === "object" &&
+      ((prevTag && (src.tag || fileTag(src)) === prevTag) ||
+        (prevUrl && String(src.url || "").trim() === prevUrl));
+
+    // Propagate updates to rules[].sources
+    for (const rule of cfg.value.rules || []) {
+      if (rule.type !== "ruleset" || !Array.isArray(rule.sources)) continue;
+      let touched = false;
+      for (let i = 0; i < rule.sources.length; i++) {
+        if (matchesSource(rule.sources[i])) {
+          const { id: _ignoredId, enabled: _ignoredEnabled, ...rest } = next;
+          rule.sources[i] = { ...rule.sources[i], ...rest, tag: nextTag };
+          touched = true;
+        }
+      }
+      if (touched && isSingboxClient(state.project.client) && prevTag !== nextTag) {
+        rule.values = rule.sources.map((s) => s.tag || fileTag(s)).join("\n");
+      }
+    }
+
+    // Propagate updates to nativeBase
+    if (Array.isArray(cfg.value.nativeBase?.ruleProviders)) {
+      for (let i = 0; i < cfg.value.nativeBase.ruleProviders.length; i++) {
+        if (matchesSource(cfg.value.nativeBase.ruleProviders[i])) {
+          const { id: _ignoredId, enabled: _ignoredEnabled, ...rest } = next;
+          cfg.value.nativeBase.ruleProviders[i] = {
+            ...cfg.value.nativeBase.ruleProviders[i],
+            ...rest,
+            tag: nextTag,
+          };
+        }
+      }
+    }
+    if (Array.isArray(cfg.value.nativeBase?.route?.rule_set)) {
+      for (let i = 0; i < cfg.value.nativeBase.route.rule_set.length; i++) {
+        const rs = cfg.value.nativeBase.route.rule_set[i];
+        if (matchesSource(rs)) {
+          cfg.value.nativeBase.route.rule_set[i] = {
+            ...rs,
+            tag: nextTag,
+            url: next.url,
+            ...(next.format ? { format: next.format } : {}),
+            ...(next.updateInterval ? { update_interval: next.updateInterval } : {}),
+          };
+        }
+      }
+    }
+
+    // Propagate tag rename to DNS references
+    if (prevTag && nextTag && prevTag !== nextTag) {
+      if (state.project.client === "clash") {
+        if (typeof cfg.value.dns?.fakeFilter === "string") {
+          cfg.value.dns.fakeFilter = replaceClashRuleSetTags(
+            cfg.value.dns.fakeFilter,
+            prevTag,
+            nextTag,
+          );
+        }
+        for (const pol of cfg.value.dns?.policies || []) {
+          if (typeof pol.domains === "string") {
+            pol.domains = replaceClashRuleSetTags(pol.domains, prevTag, nextTag);
+          }
+        }
+      } else if (isSingboxClient(state.project.client)) {
+        for (const rule of cfg.value.dns?.rules || []) {
+          if (rule.type === "rule_set" && typeof rule.values === "string") {
+            const tags = lines(rule.values).map((tag) => (tag === prevTag ? nextTag : tag));
+            rule.values = [...new Set(tags)].join("\n");
+          }
+        }
+      }
+    }
+
+    if (typingGroup && saveTyping) {
+      saveTyping(typingGroup, { markCustom: true });
+    } else {
+      save({ markCustom: true });
+    }
+    return next;
+  }
+
+  function toggleRuleSource(id, checked) {
+    const list = ensureRuleSources();
+    const idx = list.findIndex((item) => item.id === id || item.tag === id);
+    if (idx < 0) return;
+    toggleItemEnabled("ruleSources", list[idx], idx, checked);
+  }
+
+  function deleteRuleSource(id) {
+    const list = ensureRuleSources();
+    const idx = list.findIndex((item) => item.id === id || item.tag === id);
+    if (idx < 0) return;
+    const removed = list[idx];
+    const prevTag = removed.tag || fileTag(removed);
+    const prevUrl = String(removed.url || "").trim();
+    const stateKey = entryStateKey("ruleSources", removed, idx);
+    if (cfg.value.entryEnabled && Object.hasOwn(cfg.value.entryEnabled, stateKey)) {
+      delete cfg.value.entryEnabled[stateKey];
+    }
+    list.splice(idx, 1);
+    deferExpandedDelete(entryKey("ruleSources", removed.id ?? id));
+    shiftAddPositionAfterDelete("ruleSources", idx);
+
+    const matchesRemoved = (src) =>
+      src &&
+      typeof src === "object" &&
+      ((prevTag && (src.tag || fileTag(src)) === prevTag) ||
+        (prevUrl && String(src.url || "").trim() === prevUrl));
+
+    if (Array.isArray(cfg.value.nativeBase?.ruleProviders)) {
+      cfg.value.nativeBase.ruleProviders = cfg.value.nativeBase.ruleProviders.filter(
+        (s) => !matchesRemoved(s),
+      );
+    }
+    if (Array.isArray(cfg.value.nativeBase?.route?.rule_set)) {
+      cfg.value.nativeBase.route.rule_set = cfg.value.nativeBase.route.rule_set.filter(
+        (s) => !matchesRemoved(s),
+      );
+    }
+    if (Array.isArray(cfg.value.rules)) {
+      cfg.value.rules = cfg.value.rules
+        .map((rule) => {
+          if (rule.type !== "ruleset" || !Array.isArray(rule.sources) || !rule.sources.length) {
+            return rule;
+          }
+          const kept = rule.sources.filter((s) => !matchesRemoved(s));
+          if (!kept.length) return null;
+          if (kept.length !== rule.sources.length) {
+            rule.sources = kept;
+            if (isSingboxClient(state.project.client)) {
+              rule.values = kept.map((s) => s.tag || fileTag(s)).join("\n");
+            }
+          }
+          return rule;
+        })
+        .filter(Boolean);
+    }
+    if (prevTag) {
+      if (state.project.client === "clash") {
+        if (typeof cfg.value.dns?.fakeFilter === "string") {
+          cfg.value.dns.fakeFilter = replaceClashRuleSetTags(cfg.value.dns.fakeFilter, prevTag, "");
+        }
+        if (Array.isArray(cfg.value.dns?.policies)) {
+          cfg.value.dns.policies = cfg.value.dns.policies
+            .map((pol) => {
+              if (typeof pol.domains !== "string" || !pol.domains.includes("rule-set:")) return pol;
+              const nextDomains = replaceClashRuleSetTags(pol.domains, prevTag, "");
+              return nextDomains ? { ...pol, domains: nextDomains } : null;
+            })
+            .filter(Boolean);
+        }
+      } else if (isSingboxClient(state.project.client) && Array.isArray(cfg.value.dns?.rules)) {
+        cfg.value.dns.rules = cfg.value.dns.rules
+          .map((rule) => {
+            if (rule.type !== "rule_set") return rule;
+            const tags = lines(rule.values);
+            if (!tags.length) return rule;
+            const kept = tags.filter((tag) => tag !== prevTag);
+            if (!kept.length) return null;
+            return kept.length === tags.length ? rule : { ...rule, values: kept.join("\n") };
+          })
+          .filter(Boolean);
+      }
+    }
+    save({ markCustom: true });
+  }
+
+  function addOnlineRule(index = 0, overrides = {}) {
+    const rules = (cfg.value.rules ??= []);
+    const client = state.project.client;
+    const existingTags = rules
+      .filter((r) => r.type === "ruleset")
+      .flatMap((r) => (r.sources || []).map((s) => s.tag || s.name))
+      .filter(Boolean);
+    let source;
+    if (overrides.source && typeof overrides.source === "object") {
+      source = clone(overrides.source);
+    } else if (String(overrides.url || "").trim()) {
+      source = buildRuleSourceFromUrl(overrides.url, client, {
+        tag: overrides.tag ? String(overrides.tag).trim() : undefined,
+      });
+    } else {
+      const tag = uniqueLabel(existingTags, overrides.tag || "custom-rule");
+      source = {
+        tag,
+        name: tag,
+        path: tag,
+        ext: "list",
+        url: "",
+      };
+    }
+    const rule = {
+      ...newRule(),
+      type: "ruleset",
+      name: String(overrides.name || source.tag || source.name || "").trim() || tr("在线规则", "Online Rule"),
+      policy: overrides.policy || cfg.value.final || "PROXY",
+      sources: [source],
+    };
+    const rulesetIndices = [];
+    for (let i = 0; i < rules.length; i++) {
+      if (rules[i].type === "ruleset") rulesetIndices.push(i);
+    }
+    let insertAt;
+    if (index < rulesetIndices.length) {
+      insertAt = rulesetIndices[Math.max(0, index)];
+    } else if (rulesetIndices.length) {
+      insertAt = rulesetIndices[rulesetIndices.length - 1] + 1;
+    } else {
+      insertAt = 0;
+    }
+    rules.splice(insertAt, 0, rule);
+    if (!overrides.skipSave) save({ markCustom: true });
+    return rule;
+  }
+
+  function deleteOnlineRuleSource(ruleId, sourceIndex, filteredIndex = -1) {
+    const ruleIdx = (cfg.value.rules || []).findIndex((r) => r.id === ruleId);
+    if (ruleIdx < 0) return;
+    const rule = cfg.value.rules[ruleIdx];
+    const sources = rule.sources || [];
+    if (sources.length <= 1) {
+      deferExpandedDelete(entryKey("rules", ruleId));
+      deferExpandedDelete(entryKey("online-rules", ruleId + ":" + sourceIndex));
+      cfg.value.rules.splice(ruleIdx, 1);
+      shiftAddPositionAfterDelete("rules", ruleIdx);
+      if (filteredIndex >= 0) shiftAddPositionAfterDelete("online-rules", filteredIndex);
+      save({ markCustom: true });
+      return;
+    }
+    sources.splice(sourceIndex, 1);
+    deferExpandedDelete(entryKey("online-rules", ruleId + ":" + sourceIndex));
+    if (filteredIndex >= 0) shiftAddPositionAfterDelete("online-rules", filteredIndex);
     save({ markCustom: true });
   }
 
@@ -333,7 +793,6 @@ export function createConfigMutations({
     };
     const pos = Math.max(0, Math.min(index, cfg.value.groups.length));
     cfg.value.groups.splice(pos, 0, group);
-    state.expandedEntries.add(entryKey("groups", group.id));
     save({ markCustom: true });
     return group;
   }
@@ -364,7 +823,6 @@ export function createConfigMutations({
     };
     const pos = Math.max(0, Math.min(index, cfg.value.balancers.length));
     cfg.value.balancers.splice(pos, 0, balancer);
-    state.expandedEntries.add(entryKey("balancers", balancer.id));
     save({ markCustom: true });
   }
 
@@ -395,7 +853,6 @@ export function createConfigMutations({
     if (hasSubNodes || (Array.isArray(cfg.value.nodeOrder) && cfg.value.nodeOrder.length)) {
       syncXrayNodeOrder();
     }
-    state.expandedEntries.add(entryKey("nodes", nodeUiKey(node)));
     clearClientManualText?.("xray");
     state.editedSources.add("xray");
     save({ markCustom: true });
@@ -494,7 +951,6 @@ export function createConfigMutations({
           };
     const pos = Math.max(0, Math.min(index, cfg.value.dns.servers.length));
     cfg.value.dns.servers.splice(pos, 0, server);
-    state.expandedEntries.add(entryKey("dns.servers", server.id));
     save({ markCustom: true });
   }
 
@@ -527,7 +983,6 @@ export function createConfigMutations({
           };
     const pos = Math.max(0, Math.min(index, cfg.value.dns.rules.length));
     cfg.value.dns.rules.splice(pos, 0, rule);
-    state.expandedEntries.add(entryKey("dns.rules", rule.id));
     save({ markCustom: true });
   }
 
@@ -544,7 +999,6 @@ export function createConfigMutations({
     const policy = { id: uid(), domains: "", servers: "223.5.5.5" };
     const pos = Math.max(0, Math.min(index, cfg.value.dns.policies.length));
     cfg.value.dns.policies.splice(pos, 0, policy);
-    state.expandedEntries.add(entryKey("dns.policies", policy.id));
     save({ markCustom: true });
   }
 
@@ -600,7 +1054,6 @@ export function createConfigMutations({
       }
     }
     list.splice(insertAt, 0, item);
-    state.expandedEntries.add(entryKey(listKey, item.id));
     save({ markCustom: true });
     return item;
   }
@@ -643,10 +1096,76 @@ export function createConfigMutations({
     save({ markCustom: true, immediatePersist: true });
   }
 
+  function reorderFilteredList(list, predicate, from, to) {
+    if (!Array.isArray(list)) return false;
+    const indices = [];
+    for (let i = 0; i < list.length; i++) {
+      if (predicate(list[i], i)) indices.push(i);
+    }
+    if (from < 0 || to < 0 || from >= indices.length || to >= indices.length || from === to) {
+      return false;
+    }
+    const subset = indices.map((i) => list[i]);
+    reorder(subset, from, to);
+    for (let i = 0; i < indices.length; i++) {
+      list[indices[i]] = subset[i];
+    }
+    return true;
+  }
+
   function reorderZone(zone, from, to, { commit = true } = {}) {
     if (from === to) return;
     if (zone === "subscriptions") {
       reorder(state.project.subscriptions, from, to);
+      if (commit) commitReorder(zone);
+      return;
+    }
+    if (zone === "ruleSources") {
+      const list = ensureRuleSources();
+      reorder(list, from, to);
+      if (commit) commitReorder(zone);
+      return;
+    }
+    if (zone === "online-rules") {
+      const rules = cfg.value.rules || [];
+      const flat = [];
+      for (let rIdx = 0; rIdx < rules.length; rIdx++) {
+        const rule = rules[rIdx];
+        if (rule.type !== "ruleset") continue;
+        const list = rule.sources || [];
+        for (let sIdx = 0; sIdx < list.length; sIdx++) {
+          flat.push({ ruleIdx: rIdx, rule, sourceIdx: sIdx });
+        }
+      }
+      if (from < 0 || to < 0 || from >= flat.length || to >= flat.length) return;
+      const srcItem = flat[from];
+      const dstItem = flat[to];
+      if (srcItem.rule === dstItem.rule) {
+        reorder(srcItem.rule.sources, srcItem.sourceIdx, dstItem.sourceIdx);
+      } else if ((srcItem.rule.sources || []).length === 1 && (dstItem.rule.sources || []).length === 1) {
+        const rsRules = rules.filter((r) => r.type === "ruleset");
+        const fromRsIdx = rsRules.indexOf(srcItem.rule);
+        const toRsIdx = rsRules.indexOf(dstItem.rule);
+        reorderFilteredList(rules, (r) => r.type === "ruleset", fromRsIdx, toRsIdx);
+      } else {
+        // Split out the dragged source into its own ruleset rule positioned next to target
+        const [movedSource] = srcItem.rule.sources.splice(srcItem.sourceIdx, 1);
+        const wasSingle = srcItem.rule.sources.length === 0;
+        if (wasSingle) rules.splice(srcItem.ruleIdx, 1);
+        const targetRuleIdx = rules.indexOf(dstItem.rule);
+        const insertAt = from < to ? targetRuleIdx + 1 : targetRuleIdx;
+        const newEntry = {
+          ...newRule(),
+          id: wasSingle ? srcItem.rule.id : uid(),
+          enabled: srcItem.rule.enabled,
+          type: "ruleset",
+          name: movedSource.tag || movedSource.name || srcItem.rule.name,
+          policy: srcItem.rule.policy,
+          ...(srcItem.rule.noResolve ? { noResolve: true } : {}),
+          sources: [movedSource],
+        };
+        rules.splice(Math.max(0, insertAt), 0, newEntry);
+      }
       if (commit) commitReorder(zone);
       return;
     }
@@ -718,6 +1237,37 @@ export function createConfigMutations({
       if (group && Array.isArray(group.includeSubscriptions)) {
         reorder(group.includeSubscriptions, from, to);
         if (commit) commitReorder(zone);
+      }
+      return;
+    }
+    if (zone === "mitm.local" || zone === "mitm.remote") {
+      const wantRemote = zone === "mitm.remote";
+      if (
+        reorderFilteredList(
+          cfg.value.nativeExtensionEntries.mitm,
+          (item) => isRemoteFragment(item, "mitm") === wantRemote,
+          from,
+          to,
+        ) &&
+        commit
+      ) {
+        commitReorder(zone);
+      }
+      return;
+    }
+    if (zone.startsWith("extensions-local:") || zone.startsWith("extensions-remote:")) {
+      const wantRemote = zone.startsWith("extensions-remote:");
+      const key = zone.slice(wantRemote ? "extensions-remote:".length : "extensions-local:".length);
+      if (
+        reorderFilteredList(
+          cfg.value.nativeExtensionEntries[key],
+          (item) => isRemoteFragment(item, key) === wantRemote,
+          from,
+          to,
+        ) &&
+        commit
+      ) {
+        commitReorder(zone);
       }
       return;
     }
@@ -834,7 +1384,17 @@ export function createConfigMutations({
     addRuleAt,
     deleteRule,
     addNativeExtension,
+    addFilteredNativeExtension,
     deleteNativeExtension,
+    ensureRuleSources,
+    ensureRuleSourcesInclude,
+    addRuleSource,
+    addRuleSourcesFromPicker,
+    updateRuleSource,
+    toggleRuleSource,
+    deleteRuleSource,
+    addOnlineRule,
+    deleteOnlineRuleSource,
     addGroup,
     deleteGroup,
     addBalancer,

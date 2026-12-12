@@ -235,6 +235,38 @@ export function validateProject(p) {
     } else {
       delete saved.remoteProviders;
     }
+    if ((id === "clash" || isSingboxClient(id)) && Array.isArray(saved.ruleSources)) {
+      saved.ruleSources = saved.ruleSources
+        .filter((item) => item && typeof item === "object" && !Array.isArray(item))
+        .map((item) => {
+          const cleanItem = {
+            id: String(item.id || item.tag || item.url || uid()),
+            tag: String(item.tag ?? ""),
+            name: String(item.name ?? item.tag ?? ""),
+            path: String(item.path ?? ""),
+            ext: String(item.ext ?? ""),
+            url: String(item.url ?? ""),
+          };
+          if (item.enabled === false) cleanItem.enabled = false;
+          for (const key of [
+            "behavior",
+            "format",
+            "interval",
+            "proxy",
+            "cachePath",
+            "updateInterval",
+            "downloadDetour",
+          ]) {
+            const val = item[key];
+            if (typeof val === "string" || typeof val === "number") {
+              cleanItem[key] = val;
+            }
+          }
+          return cleanItem;
+        });
+    } else {
+      delete saved.ruleSources;
+    }
     if (Object.hasOwn(BUILTIN_TEMPLATE_NAMES, saved.templateId)) {
       saved.templateName = BUILTIN_TEMPLATE_NAMES[saved.templateId];
     }

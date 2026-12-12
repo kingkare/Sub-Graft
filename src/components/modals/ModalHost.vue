@@ -35,7 +35,7 @@ provide("subgraft-modal-open", modalOpen);
 function normalizeModalProps(kind, p = {}) {
   switch (kind) {
     case "source":
-      return { sourceId: p.sourceId };
+      return { sourceId: p.sourceId, insertAt: p.insertAt };
     case "backend":
       return { index: p.index ?? -1 };
     case "backend-welcome":

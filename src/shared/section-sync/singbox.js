@@ -4,6 +4,7 @@ import {
   SINGBOX_OUTBOUND_TYPES,
   SINGBOX_ROUTE_ACTIONS,
   defaultSingboxLx,
+  extractUrlExtension,
   uid,
   newRule,
   newSingboxInbound,
@@ -225,21 +226,53 @@ function formatSyncedPortRange(v) {
   return /^\d+:\d+$/.test(s) ? s.replace(":", "-") : s;
 }
 
-function buildRuleSetSource(entry) {
+function buildRuleSetSource(entry, existing, { includeRuleSourceMeta = false } = {}) {
   const tag = String(entry.tag || "").trim();
   const url = String(entry.url || "").trim();
-  let pathname = tag;
-  let ext = entry.format === "binary" ? "srs" : "json";
-  if (url) {
+  let pathname = existing?.path || tag;
+  let ext =
+    existing?.ext !== undefined && existing?.ext !== null
+      ? String(existing.ext)
+      : entry.format === "binary"
+        ? "srs"
+        : "json";
+  if (url && url !== existing?.url) {
     try {
-      pathname = new URL(url).pathname.slice(1) || tag;
-      const parsedExt = pathname.split(".").at(-1);
-      if (parsedExt) ext = parsedExt;
+      pathname = new URL(url).pathname.replace(/^\/+/, "") || tag;
+      ext = extractUrlExtension(url);
     } catch {
       // Keep fallback pathname/ext for draft URLs.
     }
   }
-  return { tag, name: tag, path: pathname, ext, url };
+  const extLower = String(ext || "").toLowerCase();
+  const inferredFormat = extLower === "json" ? "source" : "binary";
+  const rawFormat =
+    entry.format === "binary" || entry.format === "source" ? entry.format : "";
+  const rawInterval = typeof entry.update_interval === "string" ? entry.update_interval.trim() : "";
+  const updateInterval =
+    (includeRuleSourceMeta || existing?.updateInterval) &&
+    rawInterval &&
+    rawInterval !== "1d"
+      ? rawInterval
+      : "";
+  const rawDetour =
+    entry.http_client &&
+    typeof entry.http_client === "object" &&
+    !Array.isArray(entry.http_client) &&
+    typeof entry.http_client.detour === "string"
+      ? tagAlias(entry.http_client.detour.trim())
+      : "";
+  return {
+    ...(existing?.id ? { id: existing.id } : {}),
+    tag,
+    name: existing?.name || tag,
+    path: pathname,
+    ext,
+    url,
+    ...(rawFormat && rawFormat !== inferredFormat ? { format: rawFormat } : {}),
+    ...(updateInterval ? { updateInterval } : {}),
+    ...(rawDetour && existing?.downloadDetour ? { downloadDetour: rawDetour } : {}),
+  };
 }
 
 function syncUrltestInterval(raw, fallback) {
@@ -1014,14 +1047,17 @@ export function syncSingbox(section, parsed, c, options) {
 
 
     const existingSources = new Map();
+    for (const src of c.ruleSources || []) {
+      if (src?.tag && src?.url) existingSources.set(src.tag, src);
+    }
     for (const rs of c.nativeBase?.route?.rule_set || []) {
-      if (rs && typeof rs === "object" && rs.tag && rs.type === "remote" && rs.url) {
+      if (rs && typeof rs === "object" && rs.tag && rs.type === "remote" && rs.url && !existingSources.has(rs.tag)) {
         existingSources.set(rs.tag, buildRuleSetSource(rs));
       }
     }
     for (const rule of c.rules || []) {
       for (const src of rule.sources || []) {
-        if (src?.tag && src?.url) existingSources.set(src.tag, src);
+        if (src?.tag && src?.url && !existingSources.has(src.tag)) existingSources.set(src.tag, src);
       }
     }
 
@@ -1031,12 +1067,19 @@ export function syncSingbox(section, parsed, c, options) {
     }
 
     const ruleSetSources = new Map(existingSources);
+    const parsedRemoteRuleSets = [];
     if (Array.isArray(route.rule_set)) {
       unmanagedRoute.rule_set = structuredClone(route.rule_set);
       ruleSetSources.clear();
       for (const rs of route.rule_set) {
         if (rs && typeof rs === "object" && rs.tag && rs.type === "remote" && rs.url) {
-          ruleSetSources.set(rs.tag, buildRuleSetSource(rs));
+          const built = buildRuleSetSource(rs, existingSources.get(rs.tag));
+          ruleSetSources.set(rs.tag, built);
+          parsedRemoteRuleSets.push(
+            buildRuleSetSource(rs, existingSources.get(rs.tag), {
+              includeRuleSourceMeta: true,
+            }),
+          );
         }
       }
       const detourFromRuleSet = route.rule_set.find(
@@ -1225,6 +1268,21 @@ export function syncSingbox(section, parsed, c, options) {
 
       c.rules = ruleMatcher.preserveDisabled(nextRules);
       delete c.nativeRouteAnchors;
+    }
+
+    if (Array.isArray(route.rule_set) && Array.isArray(c.ruleSources)) {
+      const sourceMatcher = createEntryMatcher(c, "ruleSources", c.ruleSources || []);
+      const nextRuleSources = parsedRemoteRuleSets.map((built) => {
+        const matched = sourceMatcher.take((s) => s.tag === built.tag);
+        return sourceMatcher.track(
+          {
+            ...built,
+            id: matched?.item?.id || built.id || built.tag || uid(),
+          },
+          matched,
+        );
+      });
+      c.ruleSources = sourceMatcher.preserveDisabled(nextRuleSources);
     }
   }
 }

@@ -343,9 +343,9 @@ function buildIniRuleLines(r, client, q, policy, { disabled = false, locale = ge
         parts.push("enabled=" + (f.enabled === false ? "false" : "true"));
         remote.push(parts.join(", "));
       } else {
-        inline.push(
-          "RULE-SET," + url + "," + atom(target, "策略", "Policy") + (r.noResolve ? ",no-resolve" : ""),
-        );
+        const entryLine =
+          "RULE-SET," + url + "," + atom(target, "策略", "Policy") + (r.noResolve ? ",no-resolve" : "");
+        inline.push(!disabled && f.enabled === false ? "# " + entryLine : entryLine);
       }
     }
     return { inline, remote };

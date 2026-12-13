@@ -1460,11 +1460,25 @@ export function createPublications(options, compileRequest) {
       ...(!force && { minAge: Math.max(options.refreshMs, day) }),
     });
     const compact = data.allClients === true && data.compact === true;
-    const entries = await mapSources(input.sources, options.concurrency, async (source) => {
+    // Fetch and persist all snapshots before CPU-heavy node conversion so an isolate
+    // termination (e.g. Cloudflare Workers Error 1102 during conversion) cannot leave
+    // sibling sources holding dangling snapshot leases in the database.
+    const fetched = await mapSources(input.sources, options.concurrency, async (source) => {
       const { id } = source;
       if (source.error) return { id, error: source.error };
       try {
-        const snapshot = await getSnapshot(source);
+        return { id, snapshot: await getSnapshot(source) };
+      } catch (error) {
+        return { id, error: error.message, ...(error.status && { status: error.status }) };
+      }
+    });
+    if (fetched.length && fetched.every(({ status }) => status === 429)) {
+      throw serviceError(429, '今日刷新次数已达上限');
+    }
+    const entries = await mapSources(fetched, options.concurrency, async (item) => {
+      if (!item.snapshot) return item;
+      const { id, snapshot } = item;
+      try {
         if (data.allClients === true) {
           let conversions;
           try {
@@ -1496,9 +1510,6 @@ export function createPublications(options, compileRequest) {
         return { id, error: error.message, ...(error.status && { status: error.status }) };
       }
     });
-    if (entries.length && entries.every(({ status }) => status === 429)) {
-      throw serviceError(429, '今日刷新次数已达上限');
-    }
     return { entries, verification };
   }
 

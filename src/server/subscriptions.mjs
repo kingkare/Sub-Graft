@@ -1683,9 +1683,18 @@ export async function compilePublished(data, options, compileRequest, getSnapsho
     const result = await compileStatic(data, compileRequest);
     return { ...result, info: null, sourceStats: [], sourceVersions: new Map(), isStatic: true };
   }
-  const fetched = await mapSources(data.sources, options.concurrency, async (source) => {
+  // Fetch and persist all snapshots before CPU-heavy conversion so isolate termination
+  // (e.g. Cloudflare Workers Error 1102) cannot leave sibling snapshot leases dangling.
+  const snapshots = await mapSources(data.sources, options.concurrency, async (source) => {
     try {
-      const snapshot = await getSnapshot(source);
+      return { source, snapshot: await getSnapshot(source) };
+    } catch (error) {
+      if (error.status) throw error;
+      throw Error('订阅「' + source.name + '」' + error.message);
+    }
+  });
+  const fetched = await mapSources(snapshots, options.concurrency, async ({ source, snapshot }) => {
+    try {
       const converted = await parseUpstream(snapshot.text, data.client, options.loadUtilities);
       return {
         ...source,

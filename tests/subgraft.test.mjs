@@ -3929,3 +3929,139 @@ test("all add actions create collapsed entries by default; online rulesets, cust
   );
   assert.ok(locA && locB);
 });
+
+test("Workers 1102 fallback preserves force flag to refresh traffic, remembers single-source mode, and bounds fallback concurrency", async (t) => {
+  const store = createSubGraftStore();
+  t.after(() => store.dispose());
+  store.state.project.backend = "https://workers-free.example";
+  store.state.project.client = "clash";
+  store.state.project.subscriptions = [
+    {
+      id: "sub-1",
+      name: "One",
+      url: "https://nodes.example/one",
+      info: { upload: 10, download: 20, total: 1000, expire: 1800000000 },
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    },
+    {
+      id: "sub-2",
+      name: "Two",
+      url: "https://nodes.example/two",
+      info: { upload: 30, download: 40, total: 2000, expire: 1800000000 },
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    },
+    {
+      id: "sub-3",
+      name: "Three",
+      url: "https://nodes.example/three",
+      info: { upload: 50, download: 60, total: 3000, expire: 1800000000 },
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    },
+    {
+      id: "sub-4",
+      name: "Four",
+      url: "https://nodes.example/four",
+      info: { upload: 70, download: 80, total: 4000, expire: 1800000000 },
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    },
+    {
+      id: "sub-5",
+      name: "Five",
+      url: "https://nodes.example/five",
+      info: { upload: 90, download: 100, total: 5000, expire: 1800000000 },
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    },
+  ];
+
+  const requests = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let refreshRound = 0;
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const target = String(url);
+    if (target.endsWith("/api/health")) {
+      return Response.json({ ok: true, version: 2, storage: ["default"], turnstileSiteKey: "" });
+    }
+    if (target.endsWith("/api/source")) {
+      const body = JSON.parse(init.body || "{}");
+      requests.push(body);
+      // Simulate Workers Free 1102 on both allClients:true and multi-source batches
+      if (body.allClients === true || body.sources.length > 1) {
+        throw new TypeError("Failed to fetch");
+      }
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight--;
+      const s = body.sources[0];
+      // Simulate backend 24h cache when force === false vs fresh upstream traffic when force === true
+      const info = body.force
+        ? { upload: 1000 * refreshRound, download: 2000 * refreshRound, total: 50000, expire: 1800000000 }
+        : { upload: 10, download: 20, total: 1000, expire: 1800000000 };
+      const updatedAt = body.force
+        ? `2026-12-13T0${refreshRound}:00:00.000Z`
+        : "2026-12-12T00:00:00.000Z";
+      return Response.json({
+        entries: [{
+          id: s.id,
+          updatedAt,
+          info,
+          nodes: [{ name: `${s.id}-r${refreshRound}`, type: "ss", server: "198.51.100.1", port: 443, cipher: "aes-128-gcm", password: "pw" }],
+          warnings: [],
+        }],
+      });
+    }
+    throw Error("Unexpected URL: " + target);
+  });
+
+  // 1. First forced Refresh All: allClients batch crashes -> fallback preserves force:true & updates traffic on ALL sources
+  refreshRound = 1;
+  await store.refreshSources();
+  assert.equal(requests.length, 6); // 1 failed allClients + 5 single-source
+  assert.equal(requests[0].allClients, true);
+  assert.equal(requests[0].force, true);
+  for (const req of requests.slice(1)) {
+    assert.equal(req.allClients, undefined);
+    assert.equal(req.sources.length, 1);
+    assert.equal(req.force, true, "fallback retry of refreshSources must preserve force: true");
+  }
+  assert.ok(maxInFlight <= 3, "fallback single-source concurrency must be bounded to <= 3, got " + maxInFlight);
+  for (const sub of store.state.project.subscriptions) {
+    assert.equal(sub.info.upload, 1000);
+    assert.equal(sub.info.download, 2000);
+    assert.equal(sub.updatedAt, "2026-12-13T01:00:00.000Z");
+  }
+
+  // 2. Second forced Refresh All: skips allClients, tries single-client batch -> crashes -> remembers singleSourceBackends
+  requests.length = 0;
+  maxInFlight = 0;
+  refreshRound = 2;
+  await store.refreshSources();
+  assert.equal(requests.length, 6); // 1 failed single-client batch + 5 single-source
+  assert.equal(requests[0].allClients, undefined);
+  assert.equal(requests[0].sources.length, 5);
+  assert.equal(requests[0].force, true);
+  for (const req of requests.slice(1)) {
+    assert.equal(req.sources.length, 1);
+    assert.equal(req.force, true);
+  }
+  assert.equal(store.state.project.subscriptions[4].info.upload, 2000);
+
+  // 3. Third forced Refresh All: skips multi-source batching directly -> 5 direct single-source calls, zero 1102 crashes!
+  requests.length = 0;
+  maxInFlight = 0;
+  refreshRound = 3;
+  await store.refreshSources();
+  assert.equal(requests.length, 5);
+  assert.ok(requests.every((r) => r.allClients === undefined && r.sources.length === 1 && r.force === true));
+  assert.ok(maxInFlight <= 3, "split single-source concurrency must be bounded to <= 3, got " + maxInFlight);
+  assert.equal(store.state.project.subscriptions[0].info.upload, 3000);
+  assert.equal(store.state.project.subscriptions[4].updatedAt, "2026-12-13T03:00:00.000Z");
+
+  // 4. Non-forced ensureSubscriptionNodes on the same backend preserves force: false while staying in single-source mode
+  requests.length = 0;
+  store.switchClient("singbox");
+  await store.ensureSubscriptionNodes({ client: "singbox", force: false, silent: true });
+  assert.equal(requests.length, 5);
+  assert.ok(requests.every((r) => r.client === "singbox" && r.sources.length === 1 && r.force === false));
+});

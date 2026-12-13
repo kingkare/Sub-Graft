@@ -303,8 +303,11 @@ export function createSubscriptionController({
   const tr = (zh, en) => (t ? t(zh, en) : tx(zh, en, currentLocale()));
   // Per-subscription in-flight deduplication shared by ensureSubscriptionNodes and refreshSources
   const inFlightSources = new Map();
-  // Remembers backends where 6-client allClients conversion hit Workers Free CPU limits (Error 1102)
+  // Remembers backends where 7-client allClients conversion hit Workers Free CPU limits (Error 1102)
   const singleClientBackends = new Set();
+  // Remembers backends where multi-source batches hit Workers Free CPU limits (Error 1102)
+  const singleSourceBackends = new Set();
+  const FALLBACK_SOURCE_CONCURRENCY = 3;
   const requestApi = (path, data, base) =>
     backendApi
       ? backendApi(path, data, undefined, base)
@@ -414,6 +417,7 @@ export function createSubscriptionController({
 
     const backendKey = resolveApiBase(base);
     const useAllClients = Boolean(allClients) && !singleClientBackends.has(backendKey);
+    const splitSources = !useAllClients && singleSourceBackends.has(backendKey);
     const scope = useAllClients ? "*" : key;
 
     const reused = [];
@@ -459,70 +463,107 @@ export function createSubscriptionController({
               "Custom backend request failed (CORS or aborted): verify SUBGRAFT_ALLOWED_ORIGINS includes this site origin (or *). On Cloudflare Workers Free plan, very large subscriptions can also hit the 10ms CPU limit.",
             ),
           );
-          let response;
-          try {
-            response = await requestApi(
-              "/api/source",
-              useAllClients
-                ? { client: key, allClients: true, compact: true, sources, force, challenge }
-                : { client: key, sources, force, challenge },
-              base,
-            );
-          } catch (error) {
-            const isTransportFailure = error instanceof TypeError && !error.status;
-            if (
-              !isTransportFailure ||
-              challenge ||
-              state.project !== project ||
-              project.backend !== base
-            ) {
-              throw error;
-            }
-            if (!useAllClients && sources.length <= 1) {
-              if (base) throw corsOrCpuHint();
-              throw error;
-            }
-            // On cross-origin Cloudflare Workers Free plan, 6-client allClients conversion
-            // (or multi-source batches) for large subscriptions can exceed the 10ms CPU limit
-            // (Error 1102), causing Cloudflare to return 503 without CORS headers (surfaced as
-            // a fetch TypeError). Probe the first source in active-client mode, then fetch
-            // remaining sources concurrently before surfacing a clear CORS/CPU hint.
-            const fetchSingle = async (source) => {
-              try {
-                const single = await requestApi(
-                  "/api/source",
-                  { client: key, sources: [source], force: false },
-                  base,
-                );
-                return Array.isArray(single?.entries) ? single.entries : [];
-              } catch (fallbackError) {
-                if (fallbackError?.status) throw fallbackError;
-                if (base && fallbackError instanceof TypeError) {
-                  throw corsOrCpuHint();
-                }
-                throw fallbackError;
+          const fetchSingle = async (source, { withChallenge = false } = {}) => {
+            try {
+              const single = await requestApi(
+                "/api/source",
+                {
+                  client: key,
+                  sources: [source],
+                  force: Boolean(force),
+                  ...(withChallenge && challenge ? { challenge } : {}),
+                },
+                base,
+              );
+              return Array.isArray(single?.entries) ? single.entries : [];
+            } catch (fallbackError) {
+              if (fallbackError?.status) throw fallbackError;
+              if (base && fallbackError instanceof TypeError) {
+                throw corsOrCpuHint();
               }
-            };
-            const firstEntries = await fetchSingle(sources[0]);
-            if (state.project !== project || project.backend !== base) {
-              return { fetched: 0, notices: [], skipped: false };
+              throw fallbackError;
             }
-            const restEntries = sources.length > 1
-              ? (await Promise.all(sources.slice(1).map(async (source) => {
+          };
+          const fetchSourcesIndividually = async (items, { withChallenge = false } = {}) => {
+            const firstEntries = await fetchSingle(items[0], { withChallenge });
+            if (state.project !== project || project.backend !== base) {
+              return null;
+            }
+            const rest = items.slice(1);
+            if (!rest.length) {
+              return { entries: firstEntries };
+            }
+            const restGroups = new Array(rest.length);
+            let cursor = 0;
+            const workerCount = Math.min(FALLBACK_SOURCE_CONCURRENCY, rest.length);
+            await Promise.all(
+              Array.from({ length: workerCount }, async () => {
+                while (cursor < rest.length) {
+                  const idx = cursor++;
+                  const source = rest[idx];
                   try {
-                    return await fetchSingle(source);
+                    restGroups[idx] = await fetchSingle(source);
                   } catch (error) {
-                    return [{ id: source.id, error: error.message || tr("订阅获取失败", "Failed to fetch subscription") }];
+                    restGroups[idx] = [
+                      {
+                        id: source.id,
+                        error: error?.message || tr("订阅获取失败", "Failed to fetch subscription"),
+                      },
+                    ];
                   }
-                }))).flat()
-              : [];
+                }
+              }),
+            );
             if (state.project !== project || project.backend !== base) {
+              return null;
+            }
+            return { entries: [...firstEntries, ...restGroups.flat()] };
+          };
+          let response;
+          if (splitSources && sources.length > 1) {
+            response = await fetchSourcesIndividually(sources, { withChallenge: true });
+            if (!response) {
               return { fetched: 0, notices: [], skipped: false };
             }
-            if (useAllClients) {
-              singleClientBackends.add(backendKey);
+          } else {
+            try {
+              response = await requestApi(
+                "/api/source",
+                useAllClients
+                  ? { client: key, allClients: true, compact: true, sources, force, challenge }
+                  : { client: key, sources, force, challenge },
+                base,
+              );
+            } catch (error) {
+              const isTransportFailure = error instanceof TypeError && !error.status;
+              if (
+                !isTransportFailure ||
+                challenge ||
+                state.project !== project ||
+                project.backend !== base
+              ) {
+                throw error;
+              }
+              if (!useAllClients && sources.length <= 1) {
+                if (base) throw corsOrCpuHint();
+                throw error;
+              }
+              // On cross-origin Cloudflare Workers Free plan, multi-client allClients conversion
+              // (or multi-source batches) for large subscriptions can exceed the 10ms CPU limit
+              // (Error 1102), causing Cloudflare to return 503 without CORS headers (surfaced as
+              // a fetch TypeError). Probe the first source in active-client mode, then fetch
+              // remaining sources with bounded concurrency while preserving the caller's `force`
+              // flag so manual refreshes never silently hit the 24-hour snapshot cache.
+              response = await fetchSourcesIndividually(sources);
+              if (!response) {
+                return { fetched: 0, notices: [], skipped: false };
+              }
+              if (useAllClients) {
+                singleClientBackends.add(backendKey);
+              } else if (sources.length > 1) {
+                singleSourceBackends.add(backendKey);
+              }
             }
-            response = { entries: [...firstEntries, ...restEntries] };
           }
           if (state.project !== project || project.backend !== base) {
             return { fetched: 0, notices: [], skipped: false };

@@ -1430,3 +1430,118 @@ test('Workers D1 publish/update batches reads, writes blobs atomically inside co
     rawDb.close();
   }
 });
+
+test('Workers /api/source fetches and releases all snapshot leases before starting CPU-heavy node conversion', async (t) => {
+  const { D1_SCHEMA_STATEMENTS } = await import('../.runtime/worker/d1-schema.mjs');
+  const rawDb = new DatabaseSync(':memory:');
+  rawDb.exec('PRAGMA foreign_keys = ON;');
+  const makeStmt = (sql, params = []) => ({
+    sql,
+    params,
+    bind(...next) { return makeStmt(sql, next); },
+    async all() {
+      const stmt = rawDb.prepare(sql);
+      return { results: /^\s*SELECT\b/i.test(sql) ? stmt.all(...params) : (stmt.run(...params), []) };
+    },
+    async first(col) {
+      const row = rawDb.prepare(sql).get(...params);
+      return !row ? null : col ? row[col] : row;
+    },
+    async run() {
+      rawDb.prepare(sql).run(...params);
+      return { success: true };
+    },
+  });
+  const db = {
+    prepare: (sql) => makeStmt(sql),
+    async batch(stmts) {
+      rawDb.exec('BEGIN');
+      try {
+        const out = [];
+        for (const item of stmts) {
+          const stmt = rawDb.prepare(item.sql);
+          out.push(/^\s*SELECT\b/i.test(item.sql) ? { results: stmt.all(...item.params) } : (stmt.run(...item.params), { results: [] }));
+        }
+        rawDb.exec('COMMIT');
+        return out;
+      } catch (err) {
+        rawDb.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+
+  const timeline = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const href = String(url);
+    if (href.startsWith('https://1.1.1.1/dns-query')) {
+      const type = Number(new URL(href).searchParams.get('type'));
+      return Response.json({ Status: 0, Answer: type === 1 ? [{ type: 1, data: '93.184.216.34' }] : [] });
+    }
+    if (href === 'https://nodes.example/fast') {
+      timeline.push('fetch:fast');
+      return new Response(
+        'proxies:\n  - { name: "Fast", type: ss, server: 198.51.100.1, port: 443, cipher: aes-128-gcm, password: pw }\n',
+        { status: 200, headers: { 'subscription-userinfo': 'upload=1; download=2; total=100; expire=1800000000' } },
+      );
+    }
+    if (href === 'https://nodes.example/slow') {
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      timeline.push('fetch:slow');
+      return new Response(
+        'proxies:\n  - { name: "Slow", type: ss, server: 198.51.100.2, port: 443, cipher: aes-128-gcm, password: pw }\n',
+        { status: 200, headers: { 'subscription-userinfo': 'upload=3; download=4; total=200; expire=1800000000' } },
+      );
+    }
+    throw Error('Unexpected fetch: ' + href);
+  });
+
+  const realUtils = await (await import('../.runtime/worker/proxy-utils.mjs')).initializeUtilities();
+  let leasesAtParseStart = null;
+  const runtime = {
+    initializeUtilities: () => ({
+      parse(text) {
+        if (leasesAtParseStart === null) {
+          timeline.push('parse:start');
+          leasesAtParseStart = rawDb.prepare("SELECT COUNT(*) AS c FROM subgraft_source_snapshot WHERE lease <> '' OR lease_until > 0").get().c;
+        }
+        return realUtils.parse(text);
+      },
+      produce: realUtils.produce,
+    }),
+    schemaStatements: D1_SCHEMA_STATEMENTS,
+    allowPostgresStorage: false,
+  };
+  const env = {
+    DB: db,
+    SUBGRAFT_PUBLIC: '0',
+    SUBGRAFT_ALLOWED_ORIGINS: '*',
+    SUBGRAFT_STORAGE_KEY: 'worker-two-phase-secret-key-at-least-32-chars',
+  };
+
+  try {
+    const res = await handleWorkerApiRequest(new Request('https://api.workers.dev/api/source', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client: 'clash',
+        allClients: true,
+        compact: true,
+        force: true,
+        sources: [
+          { id: 'fast', name: 'Fast', url: 'https://nodes.example/fast' },
+          { id: 'slow', name: 'Slow', url: 'https://nodes.example/slow' },
+        ],
+      }),
+    }), env, runtime);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.entries.length, 2);
+    assert.equal(body.entries[0].info.upload, 1);
+    assert.equal(body.entries[1].info.upload, 3);
+    assert.deepEqual(timeline, ['fetch:fast', 'fetch:slow', 'parse:start']);
+    assert.equal(leasesAtParseStart, 0, 'all snapshot leases must be cleared before conversion starts');
+  } finally {
+    rawDb.close();
+  }
+});

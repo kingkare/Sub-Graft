@@ -1,4 +1,4 @@
-import { fileTag, SUBSCRIPTION_ALL_ID, SUBSCRIPTION_MANUAL_ID } from "./clients.js";
+import { CLASH_DNS_POLICY_FIELDS, fileTag, SUBSCRIPTION_ALL_ID, SUBSCRIPTION_MANUAL_ID } from "./clients.js";
 import { clone, lines, splitLines } from "./defaults.js";
 
 export const entryStateKey = (kind, item, index = 0) =>
@@ -113,7 +113,7 @@ export function activeClientConfig(config) {
     c.listeners = c.listeners.filter(active("listeners"));
   if (Array.isArray(c.extraInbounds))
     c.extraInbounds = c.extraInbounds.filter(active("extraInbounds"));
-  for (const kind of ["servers", "rules", "policies"])
+  for (const kind of ["servers", "rules", "policies", "proxyPolicies"])
     if (Array.isArray(c.dns?.[kind]))
       c.dns[kind] = c.dns[kind].filter(active("dns." + kind));
   if (explicitDisabledTags.size || explicitDisabledUrls.size) {
@@ -137,8 +137,9 @@ export function activeClientConfig(config) {
     if (typeof c.dns?.fakeFilter === "string") {
       c.dns.fakeFilter = filterRuleSetDomainLines(c.dns.fakeFilter);
     }
-    if (Array.isArray(c.dns?.policies)) {
-      c.dns.policies = c.dns.policies
+    for (const [key] of CLASH_DNS_POLICY_FIELDS) {
+      if (!Array.isArray(c.dns?.[key])) continue;
+      c.dns[key] = c.dns[key]
         .map((pol) => {
           if (typeof pol?.domains !== "string" || !pol.domains.includes("rule-set:")) return pol;
           const nextDomains = filterRuleSetDomainLines(pol.domains);

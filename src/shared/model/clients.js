@@ -345,6 +345,11 @@ export function singboxInboundTypes(locale = getLocale(), client = "singbox") {
   return [...base, ...lx];
 }
 
+export const CLASH_DNS_POLICY_FIELDS = [
+  ["policies", "nameserver-policy"],
+  ["proxyPolicies", "proxy-server-nameserver-policy"],
+];
+
 export const CLASH_LISTENER_TYPES = [
   ["mixed", "Mixed（HTTP + SOCKS）"],
   ["socks", "SOCKS5"],

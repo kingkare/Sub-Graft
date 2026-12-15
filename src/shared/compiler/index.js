@@ -20,6 +20,7 @@ import {
 import { isXrayNode, isXrayServerConfig, xrayConfig } from "../xray.js";
 import {
   addExtensionComment,
+  assertClashProxyDns,
   compileNodeRegex,
   createDisabledComments,
   customRules,
@@ -345,6 +346,7 @@ export function compile(
           }
         }
       }
+      if (client === "clash") assertClashProxyDns(config, locale);
       if (client === "xray") {
         const tags = (config.outbounds || [])
           .map((node) => node?.tag)

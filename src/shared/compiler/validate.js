@@ -23,6 +23,7 @@ import { XRAY_NON_PROXY_PROTOCOLS } from "../xray.js";
 import {
   SINGBOX_REMOVED_OUTBOUND_TYPES,
   SINGBOX_SERVERLESS_DNS_TYPES,
+  assertClashProxyDns,
   singboxDnsSupportsDialer,
   compileNodeRegex,
   customRules,
@@ -1107,6 +1108,27 @@ function validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, 
   }
 }
 
+function validateClashProxyPolicies(dns, addError, locale) {
+  if (!dns?.proxyPolicies?.length) return;
+  const seen = new Set();
+  for (const policy of dns.proxyPolicies) {
+    const domains = splitLines(policy.domains);
+    if (!domains.length || !lines(policy.servers).length) {
+      addError("dns", tx(
+        "请为每条节点解析策略填写域名匹配和 DNS 服务器。",
+        "Enter a domain match and a DNS server for each proxy DNS policy.",
+        locale,
+      ));
+    }
+    for (const domain of domains) {
+      if (seen.has(domain)) {
+        addError("dns", tx("节点解析策略重复匹配：" + domain, "Duplicate proxy DNS match: " + domain, locale));
+      }
+      seen.add(domain);
+    }
+  }
+}
+
 function validateClashInbounds(c, addError, locale = getLocale()) {
   if (c.inbound?.mixed && !isValidPort(c.inbound.port))
     addError("inbounds", tx("Mixed 端口必须是 1–65535", "Mixed port must be between 1 and 65535", locale));
@@ -1668,7 +1690,10 @@ export function validate(c, client, mode = "template", { remoteSubscriptions = [
   }
   validateRules(c, client, { outboundNameSet, rulePolicySet }, addError, locale);
 
-  if (client === "clash") validateClashInbounds(c, addError, locale);
+  if (client === "clash") {
+    validateClashInbounds(c, addError, locale);
+    validateClashProxyPolicies(c.dns, addError, locale);
+  }
   if (isSb) {
     const isLx = isSingboxLx(client);
     validateSingboxInbounds(c, addError, addWarning, locale, isLx);
@@ -2033,6 +2058,7 @@ export function validatePublishedArtifact(client, text, policy = {}) {
     if (!Object.keys(parsed).some((key) => PUBLISHED_TOP_KEYS.clash.has(key))) {
       throw Error(tx("Clash 配置缺少有效字段", "Clash config is missing valid fields", locale));
     }
+    assertClashProxyDns(parsed, locale);
     if (
       parsed["rule-providers"] &&
       typeof parsed["rule-providers"] === "object" &&

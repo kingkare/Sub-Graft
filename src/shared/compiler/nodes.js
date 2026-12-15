@@ -1,5 +1,6 @@
 import YAML from "yaml";
 import { getLocale, tx } from "../i18n.js";
+import { clashNodeNameAffixes, clashNodeNameMode } from "../model/clash-node-names.js";
 import {
   CLIENTS,
   SUBSCRIPTION_MANUAL_ID,
@@ -170,7 +171,7 @@ function renameNode(node, name, client) {
   return renamed;
 }
 
-export function mergeNodes(client, entries, reserved = []) {
+export function mergeNodes(client, entries, reserved = [], { remoteProviders } = {}) {
   const nodes = new Map();
   const sourceNames = new Map(entries.map(({ id, name }) => [id, name]));
   for (const { id, nodes: values } of entries) {
@@ -187,14 +188,54 @@ export function mergeNodes(client, entries, reserved = []) {
     const label = tag || name;
     counts.set(label, 1 + (counts.get(label) || 0));
   }
+  const byNode = new Map();
+  const unchanged = new Map();
+  let finalCounts = counts;
+  if (client === "clash" && remoteProviders && Object.keys(remoteProviders).length) {
+    const providerOption = (id) => Object.hasOwn(remoteProviders, id) ? remoteProviders[id] : undefined;
+    const enabledSources = new Map();
+    const subscriptionCounts = new Map();
+    for (const node of nodes.values()) {
+      const ids = node._subIds;
+      if (ids.includes(SUBSCRIPTION_MANUAL_ID)) continue;
+      const id = ids.find((id) => providerOption(id)?.enabled !== false);
+      if (id === undefined) continue;
+      enabledSources.set(node, id);
+      const name = node.tag || node.name;
+      subscriptionCounts.set(name, (subscriptionCounts.get(name) || 0) + 1);
+    }
+    finalCounts = new Map();
+    for (const node of nodes.values()) {
+      const original = node.tag || node.name;
+      const id = enabledSources.get(node);
+      const option = id === undefined ? undefined : providerOption(id);
+      const mode = clashNodeNameMode(option);
+      let preferred = original;
+      if (mode === "all" || (mode === "duplicates" && subscriptionCounts.get(original) > 1)) {
+        const { prefix, suffix } = clashNodeNameAffixes(option, sourceNames.get(id), id);
+        preferred = prefix + original + suffix;
+      }
+      if (preferred !== original) byNode.set(node, preferred);
+      else unchanged.set(original, (unchanged.get(original) || 0) + 1);
+      finalCounts.set(preferred, (finalCounts.get(preferred) || 0) + 1);
+    }
+  }
   const used = new Set(occupied);
-  for (const [name, count] of counts) if (count === 1 && !occupied.has(name)) used.add(name);
+  // A generated name must never displace an otherwise unique unchanged node.
+  for (const [name, count] of finalCounts) {
+    if (!occupied.has(name) && (count === 1 || unchanged.get(name) === 1)) used.add(name);
+  }
   const renameBySubId = new Map();
   const renamed = [...nodes.values()].map((node) => {
     const name = node.tag || node.name;
-    if (counts.get(name) === 1 && !occupied.has(name)) return node;
+    const preferred = byNode.get(node) ?? name;
+    if (!occupied.has(preferred) && (
+      finalCounts.get(preferred) === 1 || (preferred === name && unchanged.get(name) === 1)
+    )) {
+      return preferred === name ? node : renameNode(node, preferred, client);
+    }
     const source = sourceNames.get(node._subIds[0]) || "手工节点";
-    const base = name + " " + source.replace(/[=,\r\n]/g, " ").trim();
+    const base = preferred !== name ? preferred : name + " " + source.replace(/[=,\r\n]/g, " ").trim();
     let label = base;
     for (let suffix = 2; used.has(label); suffix++) label = base + " " + suffix;
     used.add(label);

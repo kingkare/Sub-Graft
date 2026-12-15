@@ -1716,8 +1716,12 @@ export async function compilePublished(data, options, compileRequest, getSnapsho
       ...(data.config.nodeWarnings || []),
       ...fetched.flatMap(({ name, warnings }) => warnings.map((warning) => name + '：' + warning)),
     ],
-    nodes: mergeNodes(data.client, [{ id: SUBSCRIPTION_MANUAL_ID, name: '手工节点', nodes: manual }, ...fetched],
-      ['DIRECT', 'REJECT', ...(data.config.groups || []).map(({ name }) => name)]),
+    nodes: mergeNodes(
+      data.client,
+      [{ id: SUBSCRIPTION_MANUAL_ID, name: '手工节点', nodes: manual }, ...fetched],
+      ['DIRECT', 'REJECT', ...(data.config.groups || []).map(({ name }) => name)],
+      { remoteProviders: data.config.remoteProviders },
+    ),
   };
   const result = await compileRequest({ ...data, config, mode: 'full', sources: [] });
   const sourceStats = fetched.filter(({ updatedAt }) => updatedAt)

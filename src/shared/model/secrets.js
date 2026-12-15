@@ -1,3 +1,4 @@
+import { CLASH_DNS_POLICY_FIELDS } from "./clients.js";
 import { clone } from "./defaults.js";
 
 const SENSITIVE_KEY_PATTERN =
@@ -306,8 +307,9 @@ function stripClientSecrets(rawClient) {
         }
       }
     }
-    if (Array.isArray(c.dns.policies)) {
-      for (const pol of c.dns.policies) {
+    for (const [key] of CLASH_DNS_POLICY_FIELDS) {
+      if (!Array.isArray(c.dns[key])) continue;
+      for (const pol of c.dns[key]) {
         if (!pol || typeof pol !== "object") continue;
         if (typeof pol.servers === "string") {
           pol.servers = stripSensitiveDnsText(pol.servers, true);

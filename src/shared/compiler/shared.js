@@ -34,6 +34,7 @@ export {
   stringifyYamlWithComments,
 } from "./comments.js";
 export {
+  assertClashProxyDns,
   fullConfigSections,
   sectionError,
   deepMerge,

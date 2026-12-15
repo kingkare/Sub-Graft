@@ -663,6 +663,7 @@ export function defaultClient(id) {
         fallbackDomain: "",
         respectRules: false,
         policies: [],
+        proxyPolicies: [],
         hosts: "",
       },
       inbound: {
@@ -1085,6 +1086,7 @@ export function hydratePresetConfig(raw, mode = "simple", client = "") {
     config.dns?.servers,
     config.dns?.rules,
     config.dns?.policies,
+    config.dns?.proxyPolicies,
     config.outbound?.finalRules,
     ...Object.values(config.nativeExtensionEntries || {}),
   ]) {

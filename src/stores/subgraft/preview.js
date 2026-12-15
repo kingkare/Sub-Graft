@@ -96,7 +96,7 @@ export function createPreviewController({
       );
     } else {
       const entries = inlineNodeEntries(state.project.subscriptions, client, existingNodes, tr("手工节点", "Manual Nodes"));
-      config.nodes = mergeNodes(client, entries, reserved);
+      config.nodes = mergeNodes(client, entries, reserved, { remoteProviders: config.remoteProviders });
     }
     if (client === "xray" && Array.isArray(config.nodeOrder) && config.nodeOrder.length) {
       config.nodes = applyNodeOrder(config.nodes, config.nodeOrder);
@@ -454,7 +454,10 @@ export function createPreviewController({
     const mode = hasPreviewSources(client) ? "full" : "template";
     const { config: prepared, remoteSubscriptions } = prepareCompileInput(client, cfg.value, mode);
     const sectionRemote = ["groups", "preview"].includes(section) ? remoteSubscriptions : [];
-    const result = syncSectionToConfig(client, section, nextText, prepared, sectionRemote, { locale: currentLocale() });
+    const result = syncSectionToConfig(client, section, nextText, prepared, sectionRemote, {
+      locale: currentLocale(),
+      baselineText: state.sectionBaseline,
+    });
     if (result.errors?.length) return result;
     state.sectionBaseline = nextText;
     if (result.config && typeof result.config === "object") {

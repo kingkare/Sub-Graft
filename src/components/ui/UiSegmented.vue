@@ -10,6 +10,7 @@ const props = defineProps({
   label: { type: String, default: "" },
   compact: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },
+  disabledValues: { type: Array, default: () => [] },
 });
 
 const emit = defineEmits(["update:modelValue"]);
@@ -47,22 +48,26 @@ const indicator = useSlidingIndicator(
   () => [effective.value, normalized.value.map(([v, t]) => `${v}:${t}`).join("|")],
 );
 
-const focusableIndex = computed(() => {
-  const idx = normalized.value.findIndex(([v]) => v === effective.value);
-  return idx >= 0 ? idx : 0;
-});
+const available = computed(() =>
+  normalized.value.filter(([v]) => !props.disabledValues.includes(v)),
+);
+
+const focusableValue = computed(() =>
+  available.value.find(([v]) => v === effective.value)?.[0] ?? available.value[0]?.[0],
+);
 
 function pick(val) {
-  if (props.disabled) return;
+  if (props.disabled || props.disabledValues.includes(val)) return;
   const stored =
     props.omitValue !== undefined && val === props.omitValue ? "" : val;
   emit("update:modelValue", stored);
 }
 
-function handleKeydown(event, idx) {
+function handleKeydown(event, value) {
   if (props.disabled) return;
-  const len = normalized.value.length;
-  if (!len) return;
+  const len = available.value.length;
+  const idx = available.value.findIndex(([v]) => v === value);
+  if (idx < 0) return;
   let nextIdx = -1;
   if (event.key === "ArrowRight" || event.key === "ArrowDown") {
     nextIdx = (idx + 1) % len;
@@ -75,7 +80,7 @@ function handleKeydown(event, idx) {
   }
   if (nextIdx < 0) return;
   event.preventDefault();
-  const [val] = normalized.value[nextIdx];
+  const [val] = available.value[nextIdx];
   pick(val);
   optRefs.get(val)?.focus({ preventScroll: true });
 }
@@ -105,25 +110,26 @@ function handleKeydown(event, idx) {
     />
 
     <button
-      v-for="([val, text], idx) in normalized"
+      v-for="[val, text] in normalized"
       :key="val"
       :ref="(el) => setOptRef(val, el)"
       type="button"
       role="radio"
-      :disabled="disabled"
+      :disabled="disabled || disabledValues.includes(val)"
       :aria-checked="effective === val"
-      :tabindex="disabled ? -1 : idx === focusableIndex ? 0 : -1"
+      :tabindex="!disabled && val === focusableValue ? 0 : -1"
       :class="[
         'relative z-10 inline-flex items-center justify-center rounded-sm border-0 bg-transparent text-center leading-none whitespace-nowrap transition-colors duration-150 ease-subgraft',
         compact
           ? 'min-h-7 px-2.5 text-xs'
           : 'min-h-7 px-3 text-sm',
+        disabledValues.includes(val) ? 'cursor-not-allowed opacity-55' : '',
         effective === val
           ? 'font-semibold text-segment-ink'
-          : 'font-medium text-muted hover:text-ink-strong',
+          : 'font-medium text-muted enabled:hover:text-ink-strong',
       ]"
       @click="pick(val)"
-      @keydown="handleKeydown($event, idx)"
+      @keydown="handleKeydown($event, val)"
     >
       {{ text }}
     </button>

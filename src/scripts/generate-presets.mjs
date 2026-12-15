@@ -9,6 +9,7 @@ import {
   newRule,
 } from "../shared/model.js";
 import { parseIni } from "../shared/compiler/shared.js";
+import { clashDnsRuleSetTags } from "../shared/compiler/clash.js";
 import { syncClash } from "../shared/section-sync/clash.js";
 import { syncSingbox } from "../shared/section-sync/singbox.js";
 import { syncIni } from "../shared/section-sync/ini.js";
@@ -52,9 +53,9 @@ function clashPreset(native, mode) {
       sources: [providers.get(tag)], ...(noResolve ? { noResolve: true } : {}),
     };
   });
-  const dnsKeys = [...native.dns["fake-ip-filter"], ...Object.keys(native.dns["nameserver-policy"])];
+  const dnsTags = clashDnsRuleSetTags(config.dns);
   config.nativeBase = {
-    ruleProviders: [...providers.values()].filter((source) => dnsKeys.includes("rule-set:" + source.tag)),
+    ruleProviders: [...providers.values()].filter((source) => dnsTags.has(source.tag)),
   };
   config.templateId = mode;
   config.templateName = BUILTIN_TEMPLATE_NAMES[mode];

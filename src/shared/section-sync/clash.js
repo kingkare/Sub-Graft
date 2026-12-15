@@ -1,11 +1,12 @@
 import YAML from "yaml";
 import { tx } from "../i18n.js";
+import { clashNodeNameMode } from "../model/clash-node-names.js";
 import {
-  CLASH_LISTENER_TYPES, SUBSCRIPTION_ALL_ID, SUBSCRIPTION_MANUAL_ID,
-  extractUrlExtension, fileTag, uid, newClashListener, newRule, lines, ruleTypesFor, withoutRemoteNodes,
+  CLASH_DNS_POLICY_FIELDS, CLASH_LISTENER_TYPES, SUBSCRIPTION_ALL_ID, SUBSCRIPTION_MANUAL_ID,
+  activeClientConfig, extractUrlExtension, fileTag, uid, newClashListener, newRule, lines, ruleTypesFor, withoutRemoteNodes,
 } from "../model.js";
 import { FORBIDDEN_KEYS, groupIncludedSubscriptions, groupSources, parseDurationSeconds, ruleMap } from "../compiler/shared.js";
-import { clashExcludeFilter, clashSubscriptions } from "../compiler/clash.js";
+import { clashDnsPolicyMap, clashDnsRuleSetTags, clashExcludeFilter, clashSubscriptions } from "../compiler/clash.js";
 import {
   boolVal,
   canonicalEqual,
@@ -33,6 +34,33 @@ function triBoolStr(v) {
   if (v === true || v === "true") return "true";
   if (v === false || v === "false") return "false";
   return "";
+}
+
+// Only a scalar carried through unchanged from an automatic preview is automatic.
+// Literal imports and explicit edits are fixed, even when they spell "[subscription]".
+export function prepareClashProviderSync(c, subscriptions, baseline, text) {
+  const remote = clashSubscriptions(subscriptions, c.groups, c.remoteProviders);
+  const auto = new Set();
+  let prefixEdited = false;
+  let previous, edited;
+  for (const { id, tag, provider } of remote) {
+    if (typeof baseline !== "string" || !baseline) break;
+    const opt = c.remoteProviders?.[id];
+    if (
+      opt?.nodeNameMode !== "all" || String(opt.overridePrefix ?? "").trim() || opt.nodeNamePrefixSource === "none"
+    ) continue;
+    previous ??= YAML.parseDocument(baseline);
+    edited ??= YAML.parseDocument(text);
+    const path = ["proxy-providers", tag, "override", "additional-prefix"];
+    const before = previous.getIn(path, true);
+    const after = edited.getIn(path, true);
+    if (!YAML.isScalar(before) || !YAML.isScalar(after) ||
+        before.value !== provider.override?.["additional-prefix"] || after.value !== before.value) continue;
+    const literal = baseline.slice(before.range[0], before.range[1]);
+    if (text.slice(after.range[0], after.range[1]) === literal) auto.add(tag);
+    else prefixEdited = true;
+  }
+  return { remote, auto, prefixEdited };
 }
 
 function parseClashRemoteProviderEntry(raw) {
@@ -82,8 +110,14 @@ function parseClashRemoteProviderEntry(raw) {
 
   const ov = raw.override;
   if (ov && typeof ov === "object" && !Array.isArray(ov)) {
-    if (ov["additional-prefix"]) opt.overridePrefix = String(ov["additional-prefix"]);
-    if (ov["additional-suffix"]) opt.overrideSuffix = String(ov["additional-suffix"]);
+    const prefix = String(ov["additional-prefix"] ?? "");
+    const suffix = String(ov["additional-suffix"] ?? "");
+    if (prefix.trim() || suffix.trim()) {
+      opt.nodeNameMode = "all";
+      if (prefix.trim()) opt.overridePrefix = prefix;
+      else opt.nodeNamePrefixSource = "none";
+      if (suffix.trim()) opt.overrideSuffix = suffix;
+    }
     if (ov["dialer-proxy"]) opt.overrideDialerProxy = String(ov["dialer-proxy"]).trim();
     if (ov["interface-name"]) opt.overrideInterfaceName = String(ov["interface-name"]).trim();
     const mark = intVal(ov["routing-mark"], "");
@@ -102,7 +136,7 @@ function parseClashRemoteProviderEntry(raw) {
   return opt;
 }
 
-function syncClashRemoteProviders(parsedProviders, remote, c) {
+function syncClashRemoteProviders(parsedProviders, { remote, auto }, c) {
   if (!remote.length) return;
   const providersObj =
     parsedProviders && typeof parsedProviders === "object" && !Array.isArray(parsedProviders)
@@ -115,6 +149,15 @@ function syncClashRemoteProviders(parsedProviders, remote, c) {
   for (const { id, tag } of remote) {
     if (Object.hasOwn(providersObj, tag)) {
       const parsedOpt = parseClashRemoteProviderEntry(providersObj[tag]);
+      if (auto.has(tag)) delete parsedOpt.overridePrefix;
+      const ov = providersObj[tag]?.override;
+      const hasAffixes = ov && (Object.hasOwn(ov, "additional-prefix") || Object.hasOwn(ov, "additional-suffix"));
+      if (!hasAffixes && clashNodeNameMode(next[id]) === "duplicates") {
+        // A dormant inline-only setting has no representation in a remote provider.
+        for (const key of ["nodeNameMode", "overridePrefix", "overrideSuffix", "nodeNamePrefixSource"]) {
+          if (Object.hasOwn(next[id], key)) parsedOpt[key] = next[id][key];
+        }
+      }
       if (Object.keys(parsedOpt).length) next[id] = parsedOpt;
       else delete next[id];
     } else {
@@ -295,9 +338,18 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
         d.fallbackIpcidr = "";
         d.fallbackDomain = "";
       }
-      const policyMatcher = createEntryMatcher(c, "dns.policies", d.policies || []);
-      if (dns["nameserver-policy"] && typeof dns["nameserver-policy"] === "object") {
-        const nextPolicies = Object.entries(dns["nameserver-policy"]).map(([dom, srv], idx) => {
+      for (const [key, yamlKey] of CLASH_DNS_POLICY_FIELDS) {
+        const policies = dns[yamlKey];
+        const entries = policies && typeof policies === "object" ? Object.entries(policies) : [];
+        // Preserve grouped matches and hidden rule-set tags when only other DNS fields changed.
+        if (key === "proxyPolicies" && d[key]?.length) {
+          const active = activeClientConfig({
+            dns: { [key]: d[key] }, ruleSources: c.ruleSources, entryEnabled: c.entryEnabled,
+          });
+          if (canonicalEqual(entries, Object.entries(clashDnsPolicyMap(active.dns[key])))) continue;
+        }
+        const policyMatcher = createEntryMatcher(c, "dns." + key, d[key] || []);
+        const nextPolicies = entries.map(([dom, srv], idx) => {
           const matched = policyMatcher.take((p) => p.domains === dom) || policyMatcher.takeActiveAt(idx);
           return policyMatcher.track(
             {
@@ -308,9 +360,7 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
             matched,
           );
         });
-        d.policies = policyMatcher.preserveDisabled(nextPolicies);
-      } else {
-        d.policies = policyMatcher.preserveDisabled([]);
+        d[key] = policyMatcher.preserveDisabled(nextPolicies);
       }
     }
     if ("hosts" in parsed) d.hosts = hostsStr(parsed.hosts);
@@ -472,11 +522,13 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
     return;
   }
 
-  if (section === "groups" && Array.isArray(parsed["proxy-groups"])) {
+  if (section === "groups" && (Array.isArray(parsed["proxy-groups"]) || parsed["proxy-providers"])) {
+    const providers = options.clashProviders ?? prepareClashProviderSync(c, subscriptions);
+    const { remote } = providers;
+    syncClashRemoteProviders(parsed["proxy-providers"], providers, c);
+    if (!Array.isArray(parsed["proxy-groups"])) return;
     const prev = c.groups || [];
     const groupMatcher = createEntryMatcher(c, "groups", prev);
-    const remote = clashSubscriptions(subscriptions, prev, c.remoteProviders);
-    syncClashRemoteProviders(parsed["proxy-providers"], remote, c);
     const byTag = new Map(remote.map(({ tag, id }) => [tag, id]));
     const remoteIds = new Set(byTag.values());
     const localConfig = { ...c, nodes: withoutRemoteNodes(c.nodes || [], remote) };
@@ -713,20 +765,7 @@ export function syncClash(section, parsed, c, subscriptions = [], options = {}) 
     c.rules = ruleMatcher.preserveDisabled(nextRules);
 
     if (parsedProviders && typeof parsedProviders === "object" && !Array.isArray(parsedProviders)) {
-      const extraProviderTags = new Set(
-        [
-          ...lines(c.dns?.fakeFilter),
-          ...(c.dns?.policies || []).flatMap((pol) => lines(pol.domains)),
-        ]
-          .filter((item) => item.startsWith("rule-set:"))
-          .flatMap((item) =>
-            item
-              .slice("rule-set:".length)
-              .split(",")
-              .map((tag) => tag.trim())
-              .filter(Boolean),
-          ),
-      );
+      const extraProviderTags = clashDnsRuleSetTags(d);
       const rulesetTags = new Set(
         nextRules.flatMap((r) => (r.type === "ruleset" ? (r.sources || []).map(fileTag) : [])),
       );

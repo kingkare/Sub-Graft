@@ -10,6 +10,7 @@ import {
   uid,
   usesRemoteSubscriptions,
 } from "../../shared/model.js";
+import { clashNodeNameMode } from "../../shared/model/clash-node-names.js";
 import { formatNodeFile, mergeNodes, parseNodes } from "../../shared/compiler.js";
 import { resolveApiBase } from "../../utils/api.js";
 import { download } from "../../utils/backup.js";
@@ -727,7 +728,7 @@ export function createSubscriptionController({
     if (!config) return [];
     const entries = inlineNodeEntries(state.project.subscriptions, client, config.nodes, tr("手工节点", "Manual Nodes"));
     const reserved = ["DIRECT", "REJECT", ...(config.groups || []).map(({ name }) => name)];
-    const merged = mergeNodes(client, entries, reserved);
+    const merged = mergeNodes(client, entries, reserved, { remoteProviders: config.remoteProviders });
     return client === "xray" && Array.isArray(config.nodeOrder) && config.nodeOrder.length
       ? applyNodeOrder(merged, config.nodeOrder)
       : merged;
@@ -749,9 +750,15 @@ export function createSubscriptionController({
         manualNodes: manualNodes(client),
       });
     }
-    const inlineList = hasIndex
-      ? subscriptionNodes(subs[index], client) || []
-      : mergedInlineNodes(client);
+    const subscription = hasIndex ? subs[index] : null;
+    const subId = subscription?.id;
+    const configured = client === "clash" && subId && config?.remoteProviders &&
+      Object.hasOwn(config.remoteProviders, subId) ? config.remoteProviders[subId] : undefined;
+    const inlineList = !hasIndex
+      ? mergedInlineNodes(client)
+      : configured?.enabled !== false && clashNodeNameMode(configured) !== "off"
+        ? mergedInlineNodes(client).filter((node) => nodeSubscriptionIds(node).includes(subId))
+        : subscriptionNodes(subscription, client) || [];
     return formatNodeFile(client, config, subs, {
       index,
       nodes: inlineList,

@@ -49,18 +49,23 @@ const fakeFilterModeOptions = computed(() => [
   ["rule", t("rule", "Rule")],
 ]);
 
+const policyField = computed(() =>
+  activeTab.value === "resolvers" ? "proxyPolicies" : "policies",
+);
+const policyKind = computed(() => `dns.${policyField.value}`);
+const policies = computed(() => d.value[policyField.value] || []);
 const policyAddPos = computed(() =>
-  store.addPosition("dns.policies", d.value.policies.length, 0),
+  store.addPosition(policyKind.value, policies.value.length, 0),
 );
 const policyEntries = computed(() =>
-  withAddRow(d.value.policies, policyAddPos.value, (r) => r.id).map((entry) => {
+  withAddRow(policies.value, policyAddPos.value, (r) => r.id).map((entry) => {
     if (entry.isAdd) return entry;
     const item = entry.item;
     return {
       ...entry,
-      displayName: ruleDisplayName(item, "clash", "dns.policies", locale.value),
+      displayName: ruleDisplayName(item, "clash", policyKind.value, locale.value),
       targetBadge: item.servers ? item.servers.split(/\r?\n/)[0] : "",
-      enabled: isEntryEnabled(c.value, "dns.policies", item, entry.idx),
+      enabled: isEntryEnabled(c.value, policyKind.value, item, entry.idx),
     };
   }),
 );
@@ -131,43 +136,52 @@ const resolverCounts = computed(() =>
           </section>
         </div>
 
-      <!-- Policies tab -->
-      <UiPanel v-else-if="activeTab === 'policies'" :title="t('按域名指定解析器', 'Per-Domain Resolvers')" list>
+      <UiPanel
+        v-if="activeTab === 'resolvers' || activeTab === 'policies'"
+        :title="activeTab === 'resolvers'
+          ? t('节点解析策略 · proxy-server-nameserver-policy', 'Proxy Server Resolver Policies')
+          : t('按域名指定解析器', 'Per-Domain Resolvers')"
+        list
+      >
         <div class="flex flex-col gap-2">
           <UiEntryList class="flex flex-col gap-2">
             <template v-for="entry in policyEntries" :key="entry.key">
               <UiAddRow
                 v-if="entry.isAdd"
-                sort-zone="dns.policies"
+                :sort-zone="policyKind"
                 :add-index="policyAddPos"
-                :aria-label="t('添加域名解析策略', 'Add domain resolver policy')"
-                @add="store.addDnsPolicy(policyAddPos)"
+                :aria-label="activeTab === 'resolvers'
+                  ? t('添加节点解析策略', 'Add proxy server resolver policy')
+                  : t('添加域名解析策略', 'Add domain resolver policy')"
+                @add="store.addDnsPolicy(policyAddPos, policyField)"
               />
 
               <UiEntryCard
                 v-else
-                kind="dns.policies"
+                :kind="policyKind"
                 :item-id="entry.item.id"
                 :name="entry.displayName"
                 :preview="entry.item.domains"
                 :target-badge="entry.targetBadge"
                 :disabled="!entry.enabled"
-                sort-zone="dns.policies"
+                :sort-zone="policyKind"
                 :sort-index="entry.idx"
               >
                 <template #controls>
                   <UiSwitch
                     :model-value="entry.enabled"
                     :label="t('启用条目', 'Enable entry')"
-                    @update:model-value="store.toggleEntryEnabled('dns.policies', entry.item, entry.idx, $event)"
+                    @update:model-value="store.toggleEntryEnabled(policyKind, entry.item, entry.idx, $event)"
                   />
                   <UiButton
                     variant="danger"
                     size="xs"
                     icon-only
                     :title="t('删除', 'Delete')"
-                    :aria-label="t('删除域名策略', 'Delete domain policy')"
-                    @click="store.deleteDnsPolicy(entry.idx)"
+                    :aria-label="activeTab === 'resolvers'
+                      ? t('删除节点解析策略', 'Delete proxy server resolver policy')
+                      : t('删除域名策略', 'Delete domain policy')"
+                    @click="store.deleteDnsPolicy(entry.idx, policyField)"
                   >
                     <UiIcon name="trash" :size="14" />
                   </UiButton>
@@ -179,7 +193,7 @@ const resolverCounts = computed(() =>
                     area
                     auto-grow
                     @update:model-value="entry.item.domains = $event"
-                    @typing="store.saveTyping(`dp-dom:${entry.item.id}`, { markCustom: true })"
+                    @typing="store.saveTyping(`${policyKind}:domains:${entry.item.id}`, { markCustom: true })"
                     @commit="store.endEditGroup()"
                   />
                   <UiField
@@ -188,7 +202,7 @@ const resolverCounts = computed(() =>
                     area
                     auto-grow
                     @update:model-value="entry.item.servers = $event"
-                    @typing="store.saveTyping(`dp-srv:${entry.item.id}`, { markCustom: true })"
+                    @typing="store.saveTyping(`${policyKind}:servers:${entry.item.id}`, { markCustom: true })"
                     @commit="store.endEditGroup()"
                   />
                 </div>

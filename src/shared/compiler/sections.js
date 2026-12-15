@@ -58,12 +58,49 @@ export function deepMerge(a, b, locale = getLocale()) {
   return out;
 }
 
-export function validateConfigText(client, text, locale = getLocale()) {
+export function assertClashProxyDns(config, locale, full = true) {
+  const policies = config.dns?.["proxy-server-nameserver-policy"];
+  if (policies == null) return;
+  if (typeof policies !== "object" || Array.isArray(policies)) {
+    throw sectionError("dns", tx(
+      "proxy-server-nameserver-policy 需使用域名到 DNS 服务器的映射。",
+      "proxy-server-nameserver-policy must map domains to DNS servers.", locale,
+    ));
+  }
+  const resolvers = config.dns["proxy-server-nameserver"];
+  if (Object.keys(policies).length && (!Array.isArray(resolvers) || !resolvers.some((s) => typeof s === "string" && s.trim()))) {
+    throw sectionError("dns", tx(
+      "使用节点解析策略时，请至少启用一个节点解析器（proxy-server-nameserver）。",
+      "Proxy DNS policies require at least one enabled proxy-server-nameserver.", locale,
+    ));
+  }
+  for (const [domain, value] of Object.entries(policies)) {
+    const servers = Array.isArray(value) ? value : [value];
+    if (!domain.trim() || !servers.length || servers.some((s) => typeof s !== "string" || !s.trim())) {
+      throw sectionError("dns", tx(
+        "请为每条节点解析策略填写域名匹配和 DNS 服务器。",
+        "Enter a domain match and a DNS server for each proxy DNS policy.", locale,
+      ));
+    }
+    if (full && /^rule-set:/i.test(domain)) {
+      for (const tag of domain.slice(9).split(",")) {
+        if (!Object.hasOwn(config["rule-providers"] || {}, tag)) {
+          throw sectionError("dns", tx(
+            "节点解析策略缺少对应的规则集：" + tag, "Missing rule provider for proxy DNS policy: " + tag, locale,
+          ));
+        }
+      }
+    }
+  }
+}
+
+export function validateConfigText(client, text, locale = getLocale(), section = "preview") {
   try {
     if (isObjectConfig(client)) {
       const parsed = client === "clash" ? YAML.parse(text) : parseJsonc(text, locale);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
         throw Error(tx("完整配置的顶层必须是对象", "Top-level config must be an object", locale));
+      if (client === "clash") assertClashProxyDns(parsed, locale, fullConfigSections.has(section));
     } else validateConf(text, locale);
     return { errors: [] };
   } catch (error) {
@@ -72,7 +109,7 @@ export function validateConfigText(client, text, locale = getLocale()) {
 }
 
 export function parseConfigSection(client, section, text, locale = getLocale()) {
-  const errors = validateConfigText(client, text, locale).errors;
+  const errors = validateConfigText(client, text, locale, section).errors;
   if (errors.length) throw sectionError(section, errors[0]);
   const parsed =
     client === "clash"

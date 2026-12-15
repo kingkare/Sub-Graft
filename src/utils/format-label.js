@@ -193,7 +193,7 @@ export function customRuleMeta(item, client = "clash", kind = "rules", locale = 
 export function ruleDisplayName(item, client = "clash", kind = "rules", locale = getLocale()) {
   const name = String(item?.name ?? "").trim();
   if (name) return name;
-  if (kind === "dns.policies")
+  if (kind === "dns.policies" || kind === "dns.proxyPolicies")
     return firstLine(item.domains) || firstLine(item.servers) || tx("未指定域名", "Unspecified Domain", locale);
   if (kind === "dns.rules") {
     if (item.type === "custom") {

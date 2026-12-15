@@ -1,6 +1,8 @@
 import YAML from "yaml";
 import { getLocale, tx } from "../i18n.js";
+import { clashNodeNameAffixes, clashNodeNameMode } from "../model/clash-node-names.js";
 import {
+  CLASH_DNS_POLICY_FIELDS,
   lines,
   splitLines,
   fileTag,
@@ -61,7 +63,7 @@ export function clashSubscriptions(remoteSubscriptions, groups = [], remoteProvi
       ? remoteProviders
       : {};
   return remoteSubscriptions.map(({ id, name, url }) => {
-    const base = String(name || id).trim();
+    const base = String(name || "").replace(/[\r\n]/g, "").trim() || id;
     let tag = base;
     for (let i = 2; used.has(tag); i++) tag = base + " " + i;
     used.add(tag);
@@ -95,13 +97,12 @@ export function clashSubscriptions(remoteSubscriptions, groups = [], remoteProvi
               : {}),
           };
 
+    const { prefix, suffix } = clashNodeNameMode(opt) === "all"
+      ? clashNodeNameAffixes(opt, name, id)
+      : {};
     const override = {
-      ...(String(opt.overridePrefix || "").trim()
-        ? { "additional-prefix": String(opt.overridePrefix).replace(/[\r\n]/g, "") }
-        : {}),
-      ...(String(opt.overrideSuffix || "").trim()
-        ? { "additional-suffix": String(opt.overrideSuffix).replace(/[\r\n]/g, "") }
-        : {}),
+      ...(prefix ? { "additional-prefix": prefix } : {}),
+      ...(suffix ? { "additional-suffix": suffix } : {}),
       ...(triBool(opt.overrideUdp) !== undefined ? { udp: triBool(opt.overrideUdp) } : {}),
       ...(triBool(opt.overrideTfo) !== undefined ? { tfo: triBool(opt.overrideTfo) } : {}),
       ...(triBool(opt.overrideMptcp) !== undefined ? { mptcp: triBool(opt.overrideMptcp) } : {}),
@@ -416,15 +417,21 @@ function buildClashRuleProvider(f) {
   };
 }
 
-function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getLocale()) {
-  const d = c.dns,
-    i = c.inbound,
-    p = c.panel,
-    g = c.general || {};
-  const dnsProviderTags = new Set(
+export function clashDnsPolicyMap(policies) {
+  return Object.fromEntries(
+    policies.flatMap((r) =>
+      splitLines(r.domains).map((domain) => [domain, lines(r.servers)]),
+    ),
+  );
+}
+
+export function clashDnsRuleSetTags(d) {
+  return new Set(
     [
       ...splitLines(d.mode === "fake-ip" ? d.fakeFilter : ""),
-      ...d.policies.flatMap((r) => splitLines(r.domains)),
+      ...CLASH_DNS_POLICY_FIELDS.flatMap(([key]) =>
+        (d[key] || []).flatMap((r) => splitLines(r.domains)),
+      ),
     ]
       .filter((name) => name.startsWith("rule-set:"))
       .flatMap((name) =>
@@ -435,6 +442,14 @@ function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getL
           .filter(Boolean),
       ),
   );
+}
+
+function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getLocale()) {
+  const d = c.dns,
+    i = c.inbound,
+    p = c.panel,
+    g = c.general || {};
+  const dnsProviderTags = clashDnsRuleSetTags(d);
   const customRuleProviderTags = new Set();
   for (const r of c.rules || []) {
     if (r.type !== "custom" || typeof r.values !== "string") continue;
@@ -643,12 +658,10 @@ function buildClashBase(c, remoteSubscriptions, mode = "template", locale = getL
       fbFilter.domain = lines(d.fallbackDomain);
     if (Object.keys(fbFilter).length) out.dns["fallback-filter"] = fbFilter;
   }
-  if (d.policies.length)
-    out.dns["nameserver-policy"] = Object.fromEntries(
-      d.policies.flatMap((r) =>
-        splitLines(r.domains).map((domain) => [domain, lines(r.servers)]),
-      ),
-    );
+  for (const [key, yamlKey] of CLASH_DNS_POLICY_FIELDS) {
+    if (!d[key]?.length) continue;
+    out.dns[yamlKey] = clashDnsPolicyMap(d[key]);
+  }
   if (i.tun)
     out.tun = {
       enable: true,
@@ -855,30 +868,21 @@ function collectClashDisabledComments(
     }
   }
 
-  // Disabled DNS policies (nameserver-policy)
-  const orphanPolicies = [];
-  for (const [idx, pol] of (raw.dns?.policies || []).entries()) {
-    if (isEntryEnabled(raw, "dns.policies", pol, idx)) continue;
-    const doms = splitLines(pol.domains);
-    if (!doms.length) continue;
-    const entry = Object.fromEntries(doms.map((d) => [d, lines(pol.servers)]));
-    const block = YAML.stringify(entry, { lineWidth: 0 }).trimEnd();
-    if (out.dns?.["nameserver-policy"]) {
-      addMapComment(comments, "dns.nameserver-policy", block);
-    } else {
-      orphanPolicies.push(block);
+  for (const [key, yamlKey] of CLASH_DNS_POLICY_FIELDS) {
+    const orphanPolicies = [];
+    for (const [idx, pol] of (raw.dns?.[key] || []).entries()) {
+      if (isEntryEnabled(raw, "dns." + key, pol, idx)) continue;
+      const doms = splitLines(pol.domains);
+      if (!doms.length) continue;
+      const entry = Object.fromEntries(doms.map((d) => [d, lines(pol.servers)]));
+      const block = YAML.stringify(entry, { lineWidth: 0 }).trimEnd();
+      if (out.dns?.[yamlKey]) addMapComment(comments, "dns." + yamlKey, block);
+      else orphanPolicies.push(block);
     }
-  }
-  if (orphanPolicies.length) {
-    const indented = orphanPolicies
-      .map((b) =>
-        b
-          .split(/\r?\n/)
-          .map((l) => "  " + l)
-          .join("\n"),
-      )
-      .join("\n");
-    addMapComment(comments, "dns", "nameserver-policy:\n" + indented);
+    if (orphanPolicies.length) {
+      const indented = orphanPolicies.join("\n").replace(/^/gm, "  ");
+      addMapComment(comments, "dns", yamlKey + ":\n" + indented);
+    }
   }
 }
 
